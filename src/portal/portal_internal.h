@@ -42,7 +42,8 @@ bool igloo_is_kernel_addr(unsigned long addr);
 // Define handler function type
 typedef void (*portal_op_handler)(portal_region *mem_region);
 
-// Helper function to get task based on pid from mem_region
+// Look up the target task by pid from mem_region. Returns it with a reference
+// held (get_task_struct); callers must put_task_struct() it. NULL if no task.
 struct task_struct *get_target_task_by_id(portal_region *mem_region);
 
 // Safely acquire the target task's mm for remote memory access. Looks up the

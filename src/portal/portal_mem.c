@@ -83,6 +83,10 @@ static long igloo_kernel_write_nofault(void *dst, const void *src, size_t size)
 #endif
 }
 
+/*
+ * Returns the target task with a reference held (get_task_struct), or NULL.
+ * Every caller must put_task_struct() the result on all paths.
+ */
 struct task_struct *get_target_task_by_id(portal_region* mem_region)
 {
     pid_t target_pid = (pid_t)(mem_region->header.pid);
@@ -91,6 +95,7 @@ struct task_struct *get_target_task_by_id(portal_region* mem_region)
     if (target_pid == CURRENT_PID_NUM) {
         igloo_pr_debug("igloo: Using current task (pid=%d)\n", current->pid);
         task = current;
+        get_task_struct(task);
     } else {
         igloo_pr_debug("igloo: Looking for task with pid=%d\n", target_pid);
         /*
@@ -104,6 +109,8 @@ struct task_struct *get_target_task_by_id(portal_region* mem_region)
          */
         rcu_read_lock();
         task = pid_task(find_pid_ns(target_pid, &init_pid_ns), PIDTYPE_PID);
+        if (task)
+            get_task_struct(task);
         rcu_read_unlock();
     }
     return task;
@@ -116,10 +123,10 @@ struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_current
     struct mm_struct *mm = NULL;
 
     /*
-     * The bare get_target_task_by_id() returns an *unreferenced* task; callers
-     * that then touched task->mm directly and called access_remote_vm() could
-     * fault -- the mm may be a kernel-thread/exiting mm, or get reaped mid
-     * access (observed: access_remote_vm -> down_read on a stale mmap lock ->
+     * Callers that only need the mm should use this rather than
+     * get_target_task_by_id() + task->mm. Reading task->mm directly and then
+     * calling access_remote_vm() could fault -- the mm may be a
+     * kernel-thread/exiting mm, or get reaped mid access (observed: access_remote_vm -> down_read on a stale mmap lock ->
      * kernel Oops that panics init on the kill/signal path). Mirror fs/proc:
      * hold rcu across both the pid lookup and get_task_mm(), which pins the mm
      * (mm_users ref) and returns NULL for kernel threads / already-exited tasks.

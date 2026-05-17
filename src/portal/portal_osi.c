@@ -129,7 +129,7 @@ static void portal_get_vma_name(struct vm_area_struct *vma, char *buf, size_t bu
 void handle_op_osi_proc(portal_region *mem_region)
 {
     struct task_struct *task;
-    struct mm_struct *mm;
+    struct mm_struct *mm = NULL;
     struct osi_proc *proc;
     size_t name_len = 0;
     size_t total_size = sizeof(struct osi_proc);
@@ -141,13 +141,13 @@ void handle_op_osi_proc(portal_region *mem_region)
     if (!task) {
         igloo_debug_osi("igloo: Handling HYPER_OP_OSI_PROC for NULL task\n");
         mem_region->header.op = (HYPER_RESP_READ_FAIL);
-        return;
+        goto cleanup;
     }
 
     // Now we can safely use task->pid
     igloo_debug_osi("igloo: Handling HYPER_OP_OSI_PROC for PID %d\n", task->pid);
 
-    mm = task->mm;
+    mm = get_task_mm(task);
 
     // Initialize the OSI proc structure at the beginning of data buffer
     proc = (struct osi_proc *)data_buf;
@@ -201,7 +201,12 @@ void handle_op_osi_proc(portal_region *mem_region)
 
     mem_region->header.size = (total_size);
     mem_region->header.op = (HYPER_RESP_READ_OK);
+
+cleanup:
+    if (mm) mmput(mm);
+    if (task) put_task_struct(task);
 }
+
 
 void handle_op_osi_proc_handles(portal_region *mem_region)
 {
@@ -364,7 +369,7 @@ void handle_op_osi_proc_all(portal_region *mem_region)
 void handle_op_osi_proc_exe(portal_region *mem_region)
 {
     struct task_struct *task;
-    struct mm_struct *mm;
+    struct mm_struct *mm = NULL;
     char *data_buf = PORTAL_DATA(mem_region);
     char *path;
     size_t pathlen = 0;
@@ -375,19 +380,19 @@ void handle_op_osi_proc_exe(portal_region *mem_region)
     if (!task) {
         igloo_debug_osi("igloo: Handling HYPER_OP_OSI_PROC_EXE for NULL task\n");
         mem_region->header.op = (HYPER_RESP_READ_FAIL);
-        return;
+        goto cleanup;
     }
 
     // Now we can safely use task->pid
     igloo_debug_osi("igloo: Handling HYPER_OP_OSI_PROC_EXE for PID %d\n", task->pid);
 
-    mm = task->mm;
+    mm = get_task_mm(task);
     if(mm && mm->exe_file) {
         char *path_buf = kmalloc(CHUNK_SIZE, GFP_KERNEL);
         if (!path_buf) {
             igloo_debug_osi("igloo: Failed to allocate memory for path buffer!\n");
             mem_region->header.op = (HYPER_RESP_READ_FAIL);
-            return;
+            goto cleanup;
         }
         path = d_path(&mm->exe_file->f_path, path_buf, CHUNK_SIZE);
         if (!IS_ERR(path)) {
@@ -408,11 +413,15 @@ void handle_op_osi_proc_exe(portal_region *mem_region)
     }
 
     mem_region->header.size = pathlen;
+
+cleanup:
+    if (mm) mmput(mm);
+    if (task) put_task_struct(task);
 }
+
 
 void handle_op_osi_mappings(portal_region *mem_region)
 {
-    struct task_struct *task;
     struct mm_struct *mm;
     struct vm_area_struct *vma;
     struct osi_module *mapping;
@@ -428,20 +437,8 @@ void handle_op_osi_mappings(portal_region *mem_region)
     unsigned int major, minor;
     dev_t dev;  // moved outside inner block
 
-    task = get_target_task_by_id(mem_region);
-
-    // Check for NULL task before using task->pid
-    if (!task) {
-        igloo_debug_osi("igloo: Handling HYPER_OP_OSI_MAPPINGS for NULL task\n");
-        mem_region->header.size = (sizeof(struct osi_result_header));  // Return at least the header
-        mem_region->header.op = (HYPER_RESP_READ_FAIL);
-        return;
-    }
-
-    // Now we can safely use task->pid
-    igloo_debug_osi("igloo: Handling HYPER_OP_OSI_MAPPINGS for PID %d\n", task->pid);
-
-    mm = task->mm;
+    igloo_debug_osi("igloo: Handling HYPER_OP_OSI_MAPPINGS for pid %llu\n",
+                    (unsigned long long)(mem_region->header.pid));
 
     // Reserve space for count at beginning (now two counts: returned mappings and total mappings)
     max_mappings = (CHUNK_SIZE / 2) / sizeof(struct osi_module);
@@ -450,7 +447,15 @@ void handle_op_osi_mappings(portal_region *mem_region)
     header->result_count = 0;
     header->total_count = 0;
 
-    // Check if we have a valid mm_struct
+    /*
+     * Pin the mm (mm_users) rather than reading task->mm: the task may exit
+     * concurrently, and exit_mm() can drop the last reference while we walk
+     * the VMAs. This also takes no task_struct reference, so there is nothing
+     * to put on any return path below other than the mm.
+     */
+    mm = get_target_task_mm(mem_region, NULL);
+
+    // No such task, kernel thread, or task already past exit_mm()
     if (!mm) {
         mem_region->header.size = (sizeof(struct osi_result_header));
         mem_region->header.op = (HYPER_RESP_READ_OK);
@@ -477,6 +482,7 @@ void handle_op_osi_mappings(portal_region *mem_region)
     if (mmap_read_lock_killable(mm)) {
         mem_region->header.size = (sizeof(__le64) * 2);
         mem_region->header.op = (HYPER_RESP_READ_FAIL);
+        mmput(mm);
         return;
     }
     #define IGLOO_MMAP_UNLOCK(mm) mmap_read_unlock(mm)
@@ -485,6 +491,7 @@ void handle_op_osi_mappings(portal_region *mem_region)
         if (down_read_killable(&mm->mmap_lock)) {
             mem_region->header.size = (sizeof(__le64) * 2);
             mem_region->header.op = (HYPER_RESP_READ_FAIL);
+            mmput(mm);
             return;
         }
         #define IGLOO_MMAP_UNLOCK(mm) up_read(&mm->mmap_lock)
@@ -492,6 +499,7 @@ void handle_op_osi_mappings(portal_region *mem_region)
         if (down_read_killable(&mm->mmap_sem)) {
             mem_region->header.size = (sizeof(__le64) * 2);
             mem_region->header.op = (HYPER_RESP_READ_FAIL);
+            mmput(mm);
             return;
         }
         #define IGLOO_MMAP_UNLOCK(mm) up_read(&mm->mmap_sem)
@@ -600,6 +608,8 @@ void handle_op_osi_mappings(portal_region *mem_region)
 
     igloo_debug_osi("igloo: Returned %d VMA mappings (total VMAs: %d), buffer used: %zu bytes\n",
                   count, mm->map_count, string_offset);
+
+    mmput(mm);
 }
 
 void handle_op_read_procargs(portal_region *mem_region)
@@ -807,7 +817,7 @@ void handle_op_read_fds(portal_region *mem_region)
         header->total_count = 0;
         mem_region->header.size = (sizeof(struct osi_result_header));
         mem_region->header.op = (HYPER_RESP_READ_FAIL);
-        return;
+        goto cleanup;
     }
 
     // -------------------------------------------------------------
@@ -822,7 +832,7 @@ void handle_op_read_fds(portal_region *mem_region)
         if (!task->fs) {
             mem_region->header.size = sizeof(struct osi_result_header);
             mem_region->header.op = HYPER_RESP_READ_OK;
-            return;
+            goto cleanup;
         }
 
         // Safely extract the pwd struct
@@ -867,7 +877,7 @@ void handle_op_read_fds(portal_region *mem_region)
         }
         
         path_put(&pwd);
-        return;
+        goto cleanup;
     }
 
     // -------------------------------------------------------------
@@ -879,7 +889,7 @@ void handle_op_read_fds(portal_region *mem_region)
         header->total_count = 0;
         mem_region->header.size = sizeof(struct osi_result_header);
         mem_region->header.op = HYPER_RESP_READ_FAIL;
-        return;
+        goto cleanup;
     }
 
     // -------------------------------------------------------------
@@ -974,7 +984,7 @@ void handle_op_read_fds(portal_region *mem_region)
         task_unlock(task);
         mem_region->header.size = (sizeof(struct osi_result_header));
         mem_region->header.op = (HYPER_RESP_READ_OK);
-        return;
+        goto cleanup;
     }
 
     spin_lock(&files->file_lock);
@@ -1086,4 +1096,7 @@ void handle_op_read_fds(portal_region *mem_region)
 
     igloo_debug_osi("igloo: Returned %d file descriptors (total: %d), buffer used: %zu bytes\n",
                   count, total_count, string_offset);
+
+cleanup:
+    if (task) put_task_struct(task);
 }
