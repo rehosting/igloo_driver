@@ -119,7 +119,7 @@ unsigned long igloo_mb_call(unsigned long nr,
     mb->event_pa = event_pa;
     mb->event_len = event_len;
     if (str) {
-        strlcpy((char *)mb->payload, str, IGLOO_MB_PAYLOAD_MAX);
+        strscpy((char *)mb->payload, str, IGLOO_MB_PAYLOAD_MAX);
         mb->str_arg = str_arg;
     } else {
         mb->str_arg = 0;
