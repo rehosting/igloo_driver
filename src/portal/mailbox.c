@@ -5,6 +5,9 @@
 #include <linux/preempt.h>
 #include <asm/io.h>
 #include <asm/barrier.h>
+#ifdef CONFIG_ARM
+#include <asm/opcodes-virt.h>
+#endif
 #include "portal_internal.h"
 #include "mailbox.h"
 
@@ -42,6 +45,16 @@ static inline void igloo_mb_doorbell(void)
                        "memory");
         return;
     }
+#elif defined(CONFIG_ARM)
+    if (igloo_mb_mode == IGLOO_MB_HVC) {
+        /* SMC32: r0 is the function ID, and r1-r3 are not preserved. */
+        register unsigned long r0 asm("r0") = IGLOO_SMCCC_MAILBOX;
+        asm volatile(__HVC(0)
+                     : "+r"(r0)
+                     :
+                     : "r1", "r2", "r3", "r12", "memory");
+        return;
+    }
 #endif
     igloo_hypercall4(IGLOO_HYPER_MAILBOX, 0, 0, 0, 0);
 }
@@ -57,8 +70,13 @@ static bool igloo_mb_wanted(u64 nr)
     const u64 *set = igloo_mb_shared + IGLOO_MB_SH_FILTER;
     unsigned int h = IGLOO_MB_FILTER_HASH(nr), i;
 
-    if (smp_load_acquire(&igloo_mb_shared[IGLOO_MB_SH_FILTER_ON]) != 1)
+    /*
+     * An acquire, spelled out: smp_load_acquire() wants a native word, and
+     * the slots are u64 on 32-bit kernels too.
+     */
+    if (READ_ONCE(igloo_mb_shared[IGLOO_MB_SH_FILTER_ON]) != 1)
         return true;
+    smp_rmb();
     for (i = 0; i < IGLOO_MB_FILTER_SLOTS; i++) {
         u64 v = READ_ONCE(set[(h + i) & (IGLOO_MB_FILTER_SLOTS - 1)]);
 
@@ -162,7 +180,7 @@ int igloo_mailbox_init(void)
     }
     if (mode == INT_MAX)
         mode = IGLOO_MB_OFF;
-#ifndef CONFIG_ARM64
+#if !defined(CONFIG_ARM64) && !defined(CONFIG_ARM)
     if (mode == IGLOO_MB_HVC)
         mode = IGLOO_MB_OFF;
 #endif

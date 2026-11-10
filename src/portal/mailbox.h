@@ -17,13 +17,21 @@
  * physical address of linear-map memory.
  */
 
-/* SMCCC function ID of the arm64 KVM doorbell (mode 2). */
+/*
+ * SMCCC function ID of the KVM doorbell (mode 2): an SMC64 fast call from an
+ * arm64 kernel, and its SMC32 counterpart from a 32-bit ARM kernel run as an
+ * AArch32 guest on an arm64 host.
+ */
+#ifdef CONFIG_ARM64
 #define IGLOO_SMCCC_MAILBOX 0xC3001338UL
+#else
+#define IGLOO_SMCCC_MAILBOX 0x83001338UL
+#endif
 
 /* Transport modes, as returned by IGLOO_HYPER_REGISTER_MAILBOX. */
 #define IGLOO_MB_OFF  0  /* registers only: the original ABI */
 #define IGLOO_MB_HC   1  /* doorbell = the ordinary hypercall instruction */
-#define IGLOO_MB_HVC  2  /* doorbell = hvc #0 with x0 = IGLOO_SMCCC_MAILBOX */
+#define IGLOO_MB_HVC  2  /* doorbell = hvc #0 with x0/r0 = IGLOO_SMCCC_MAILBOX */
 
 struct igloo_mailbox {
     u8  magic[8];       /* "IGLOOMB1" */
