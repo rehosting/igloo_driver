@@ -60,10 +60,12 @@ void handle_op_kallsyms_lookup(portal_region *r){ r->header.op = HYPER_RESP_READ
 #endif
 void handle_op_tramp_generate(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 void handle_op_hyperfs_add_hyperfile(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
+#ifndef KL_HAVE_NETDEVS
 void handle_op_register_netdev(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 void handle_op_lookup_netdev(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 void handle_op_set_netdev_state(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 void handle_op_get_netdev_state(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
+#endif
 #ifndef KL_HAVE_MEM
 void handle_op_copy_buf_guest(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 #endif

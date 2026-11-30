@@ -5,6 +5,21 @@
 #include "../netdevs/igloonet.h"
 
 #include <linux/ctype.h>
+#include <linux/rtnetlink.h>
+
+/* A kernel-lift build (KL_HAVE_NETDEVS) may not have the kernel's
+ * net_device.pcpu_refcnt offset, and dev_put()/dev_hold() are inline: look
+ * devices up under rtnl_lock with __dev_get_by_name (no reference taken;
+ * the device cannot go away while rtnl is held). */
+#ifdef KL_HAVE_NETDEVS
+#define NETDEV_GET(name)	({ rtnl_lock(); __dev_get_by_name(&init_net, name); })
+#define NETDEV_PUT(ndev)	rtnl_unlock()
+#define NETDEV_LOCKED		1
+#else
+#define NETDEV_GET(name)	dev_get_by_name(&init_net, name)
+#define NETDEV_PUT(ndev)	dev_put(ndev)
+#define NETDEV_LOCKED		0
+#endif
 
 static void trim_name(char *s)
 {
@@ -53,7 +68,7 @@ void handle_op_register_netdev(portal_region *mem_region)
 void handle_op_lookup_netdev(portal_region *mem_region)
 {
     char *devname = (char *)PORTAL_DATA(mem_region);
-    struct net_device *ndev = dev_get_by_name(&init_net, devname);
+    struct net_device *ndev = NETDEV_GET(devname);
 
     // printk(KERN_EMERG "igloo: lookup_netdev request for '%s'\n", devname);
 
@@ -61,8 +76,9 @@ void handle_op_lookup_netdev(portal_region *mem_region)
         // printk(KERN_EMERG "igloo: found netdev '%s' at %p\n", devname, ndev);
         mem_region->header.op = HYPER_RESP_READ_NUM;
         mem_region->header.size = (uintptr_t)ndev;
-        dev_put(ndev);
-    } else {
+    }
+    NETDEV_PUT(ndev);
+    if (!ndev) {
         printk(KERN_EMERG "igloo: netdev '%s' not found\n", devname);
         mem_region->header.op = HYPER_RESP_READ_FAIL;
         mem_region->header.size = 0;
@@ -78,15 +94,17 @@ void handle_op_set_netdev_state(portal_region *mem_region)
 
     // printk(KERN_EMERG "igloo: set_netdev_state request for '%s' state=%lu\n", devname, requested_state);
 
-    ndev = dev_get_by_name(&init_net, devname);
+    ndev = NETDEV_GET(devname);
     if (!ndev) {
+        NETDEV_PUT(ndev);
         printk(KERN_EMERG "igloo: netdev '%s' not found\n", devname);
         mem_region->header.op = HYPER_RESP_READ_FAIL;
         mem_region->header.size = 0;
         return;
     }
 
-    rtnl_lock();
+    if (!NETDEV_LOCKED)
+        rtnl_lock();
     if (requested_state) {
         if (!(ndev->flags & IFF_UP)) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,12,0)
@@ -104,7 +122,8 @@ void handle_op_set_netdev_state(portal_region *mem_region)
 #endif
         }
     }
-    rtnl_unlock();
+    if (!NETDEV_LOCKED)
+        rtnl_unlock();
 
     if (ret == 0) {
         // printk(KERN_EMERG "igloo: netdev '%s' state set to %lu\n", devname, requested_state);
@@ -115,7 +134,7 @@ void handle_op_set_netdev_state(portal_region *mem_region)
         mem_region->header.op = HYPER_RESP_READ_NUM;
         mem_region->header.size = ret;
     }
-    dev_put(ndev);
+    NETDEV_PUT(ndev);
 }
 
 void handle_op_get_netdev_state(portal_region *mem_region)
@@ -126,8 +145,9 @@ void handle_op_get_netdev_state(portal_region *mem_region)
 
     // printk(KERN_EMERG "igloo: get_netdev_state request for '%s'\n", devname);
 
-    ndev = dev_get_by_name(&init_net, devname);
+    ndev = NETDEV_GET(devname);
     if (!ndev) {
+        NETDEV_PUT(ndev);
         printk(KERN_EMERG "igloo: netdev '%s' not found\n", devname);
         mem_region->header.op = HYPER_RESP_READ_FAIL;
         mem_region->header.size = 0;
@@ -139,5 +159,5 @@ void handle_op_get_netdev_state(portal_region *mem_region)
 
     mem_region->header.op = HYPER_RESP_READ_NUM;
     mem_region->header.size = state;
-    dev_put(ndev);
+    NETDEV_PUT(ndev);
 }
