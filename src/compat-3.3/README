@@ -1,0 +1,6 @@
+Compat set for 3.0-3.x vendor kernels too old for compat-4.1 (built and checked
+on 3.3), for the faithful no-GPL builds (IGLOO_COMPAT_DIR=.../compat-3.3). It
+reuses compat-2.6.36's kl_compat.h and every stand-in header except
+<linux/atomic.h> and <linux/printk.h>, which these kernels have and the
+stand-ins would shadow. Beyond compat-4.1's set it keeps <asm/syscall.h> (ARM
+gained it ~3.18), <linux/hashtable.h> (3.7) and <linux/uidgid.h> (3.5).
