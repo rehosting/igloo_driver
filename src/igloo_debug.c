@@ -12,6 +12,16 @@ struct igloo_debug_config igloo_debug_flags;
  */
 extern struct igloo_debug_config igloo_debug __attribute__((weak));
 
+/*
+ * Take the weak symbol's address in data, not in code. In code, arm64 GCC
+ * reaches a weak undefined symbol through the GOT (R_AARCH64_ADR_GOT_PAGE /
+ * LD64_GOT_LO12_NC), which the arm64 module loader rejects ("unsupported RELA
+ * relocation: 312"), so igloo.ko failed to load at all. A data initializer is a
+ * plain absolute relocation that resolves to NULL when the symbol is missing.
+ * volatile keeps the compiler from folding the load back into a code reference.
+ */
+static const struct igloo_debug_config *volatile kernel_igloo_debug = &igloo_debug;
+
 static bool debug_param_set;
 
 /* Same syntax as the boot argument: "all", "none", or a comma-separated list. */
@@ -56,6 +66,8 @@ MODULE_PARM_DESC(debug, "all, none, or a comma-separated list of portal,uprobe,k
 /* The module parameter wins; otherwise inherit the kernel's boot argument. */
 void igloo_debug_init(void)
 {
-    if (!debug_param_set && &igloo_debug)
-        igloo_debug_flags = igloo_debug;
+    const struct igloo_debug_config *kflags = kernel_igloo_debug;
+
+    if (!debug_param_set && kflags)
+        igloo_debug_flags = *kflags;
 }
