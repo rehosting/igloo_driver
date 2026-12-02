@@ -55,4 +55,45 @@ struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_current
 PORTAL_OP_LIST
 #undef X
 
+/*
+ * Refusals and errors for the pseudofile ops (sysfs today; procfs, devfs and
+ * sysctl follow the same contract). The reply is HYPER_RESP_READ_NUM with
+ * header.size = (u64)(s64)-errno: success ids are positive ints, and Penguin
+ * reads a value in the top 4095 of the u64 range (IS_ERR_VALUE) as -errno, the
+ * same encoding handle_op_exec() uses.
+ *
+ * errno numbers above 34 differ between architectures (EOPNOTSUPP is 95 on
+ * x86/arm and 122 on MIPS), so the wire carries asm-generic numbers: the
+ * errno-base range (1..34) is the same everywhere and passes through,
+ * EOPNOTSUPP and ENAMETOOLONG are translated, and anything else above 34
+ * becomes EIO (the real value is printed). Meanings Penguin acts on:
+ *   EOPNOTSUPP  refused by design (warn, skip)
+ *   ENOTDIR     an existing file used as a dir (warn, skip)
+ *   EEXIST      collides with a kernel object the portal must not replace
+ *   EAGAIN      the parent does not exist yet; retry later
+ */
+#define PORTAL_WIRE_ENAMETOOLONG 36
+#define PORTAL_WIRE_EOPNOTSUPP   95
+#define PORTAL_WIRE_ERRNO_BASE_MAX 34
+
+static inline void portal_reply_errno(portal_region *mem_region, int err)
+{
+    long wire;
+
+    if (err > 0)
+        err = -err;
+    if (err == -EOPNOTSUPP) {
+        wire = -PORTAL_WIRE_EOPNOTSUPP;
+    } else if (err == -ENAMETOOLONG) {
+        wire = -PORTAL_WIRE_ENAMETOOLONG;
+    } else if (err < 0 && err >= -PORTAL_WIRE_ERRNO_BASE_MAX) {
+        wire = err;
+    } else {
+        printk(KERN_INFO "igloo: portal error %d sent to the host as EIO\n", err);
+        wire = -EIO;
+    }
+    mem_region->header.size = (uint64_t)(int64_t)wire;
+    mem_region->header.op = HYPER_RESP_READ_NUM;
+}
+
 #endif /* __PORTAL_INTERNAL_H__ */
