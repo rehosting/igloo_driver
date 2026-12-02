@@ -4,8 +4,37 @@
 #include <linux/wait.h>
 #include <linux/sched.h>
 #include "portal_op_list.h"
+#include <linux/netdevice.h>
+#include <net/net_namespace.h>
 
 uint64_t portal_interrupt = 0;
+
+void portal_raise_interrupt(uint64_t bits)
+{
+    /* The host reads and clears the word inside the interrupt window; a bit
+     * raised concurrently is at worst seen one window late. */
+    WRITE_ONCE(portal_interrupt, READ_ONCE(portal_interrupt) | bits);
+}
+
+/*
+ * Tell the host when an interface appears in init_net, so pseudofiles it
+ * deferred because their /sys/class/net/<if> (or .../net/<if>) parent did not
+ * exist yet (-EAGAIN from portal_sysfs) can be retried. Only sets a bit: the
+ * notifier runs under rtnl, and the retry happens at the next syscall.
+ */
+static int portal_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
+{
+    struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+
+    if ((event == NETDEV_REGISTER || event == NETDEV_CHANGENAME) &&
+        dev && net_eq(dev_net(dev), &init_net))
+        portal_raise_interrupt(PORTAL_INTERRUPT_NETDEV);
+    return NOTIFY_DONE;
+}
+
+static struct notifier_block portal_netdev_nb = {
+    .notifier_call = portal_netdev_event,
+};
 
 // Operation handler table
 static const portal_op_handler op_handlers[] = {
@@ -110,5 +139,9 @@ int igloo_portal_init(void)
     igloo_hypercall2(IGLOO_HYPER_REGISTER_MEM_REGION, (unsigned long) PAGE_SIZE - sizeof(region_header), 0);
     igloo_hypercall2(IGLOO_HYPER_ENABLE_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, 0);
     igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, 1, 0);
+    /* Not fatal: without it, deferred pseudofiles are only retried when the
+     * host has other work. */
+    if (register_netdevice_notifier(&portal_netdev_nb))
+        pr_warn("igloo: portal netdev notifier not registered\n");
     return 0;
 }

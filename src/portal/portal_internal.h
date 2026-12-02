@@ -96,4 +96,14 @@ static inline void portal_reply_errno(portal_region *mem_region, int err)
     mem_region->header.op = HYPER_RESP_READ_NUM;
 }
 
+/*
+ * Bits in the portal interrupt word (portal.c). The host sets
+ * PORTAL_INTERRUPT_PENDING when it has queued work; the kernel ORs in event
+ * bits so the host can react to things it can't see itself. Any non-zero
+ * value makes the next syscall take a portal interrupt window.
+ */
+#define PORTAL_INTERRUPT_PENDING 0x1ULL
+#define PORTAL_INTERRUPT_NETDEV  0x2ULL  /* a netdev was registered/renamed in init_net */
+void portal_raise_interrupt(uint64_t bits);
+
 #endif /* __PORTAL_INTERNAL_H__ */
