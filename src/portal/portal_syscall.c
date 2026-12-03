@@ -14,6 +14,7 @@ extern spinlock_t syscall_hook_lock;
 extern atomic_t global_syscall_hook_count;
 extern atomic_t global_syscall_enter_hook_count;
 extern atomic_t global_syscall_return_hook_count;
+extern atomic_t global_syscall_str_filter_hook_count;
 
 // Using normalize_syscall_name and syscall_name_hash from syscalls_hc.h
 
@@ -57,6 +58,13 @@ void handle_op_register_syscall_hook(portal_region *mem_region)
         kernel_hook->normalized_name_len = 0;
     }
     
+    // Count string-filter hooks before the hook becomes visible, so a syscall
+    // that can see it also copies the guest strings it needs (syscalls_hc.c,
+    // prefetch_user_strings()).
+    if (syscall_hook_has_str_filter(&kernel_hook->hook)) {
+        atomic_inc(&global_syscall_str_filter_hook_count);
+    }
+
     // Add to the main hook table indexed by pointer address
     spin_lock(&syscall_hook_lock);
     hash_add_rcu(syscall_hook_table, &kernel_hook->hlist, (unsigned long)kernel_hook);
@@ -112,6 +120,9 @@ static void unregister_syscall_deferred(struct work_struct *work)
     }
     if (hook_ptr->hook.on_return) {
         atomic_dec(&global_syscall_return_hook_count);
+    }
+    if (syscall_hook_has_str_filter(&hook_ptr->hook)) {
+        atomic_dec(&global_syscall_str_filter_hook_count);
     }
 
     for (i = 0; i < IGLOO_SYSCALL_MAXARGS; i++) {
