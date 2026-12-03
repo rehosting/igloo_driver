@@ -142,146 +142,138 @@ int unregister_syscall_hook(struct kernel_syscall_hook *hook_ptr);
 
 int syscalls_hc_init(void);
 
-/* Helper for chunked comparison to avoid large stack buffers */
-#define CMP_CHUNK_SIZE 64
-
 #include <linux/slab.h>
 
-#define MAX_FAST_STR_LEN 256
 #define MAX_SAFE_ALLOC 4096 // Typical PATH_MAX limit
 
-static inline bool check_str_exact(long user_ptr, const char *pattern, int len) {
-    char stack_buf[MAX_FAST_STR_LEN];
-    char *buf = stack_buf;
-    bool match = false;
-    long ret;
+/* Slots in struct igloo_user_strs: one per syscall argument, plus the return
+ * value (a string filter on the return value treats it as a user pointer). */
+#define IGLOO_USTR_RETVAL_SLOT IGLOO_SYSCALL_MAXARGS
+#define IGLOO_USTR_SLOTS (IGLOO_SYSCALL_MAXARGS + 1)
 
-    // Basic sanity checks
-    if (!user_ptr || !pattern || len <= 0 || len >= MAX_SAFE_ALLOC) return false;
+/*
+ * A guest string argument, copied from user memory once per syscall BEFORE the
+ * hook lists are walked under rcu_read_lock() (strncpy_from_user() can fault
+ * and sleep, which is not allowed inside an RCU read-side section). The string
+ * filters below then compare against this copy and never touch user memory.
+ */
+struct igloo_user_str {
+    char *buf;   /* copied bytes; NULL if this slot was not copied */
+    u32 cap;     /* bytes requested (the most any filter on this slot needs) */
+    s32 len;     /* strlen() if a NUL was found within cap, else -1 */
+    u32 avail;   /* bytes readable from the start of the string (<= cap) */
+};
 
-    // If the length exceeds our safe stack buffer, allocate from the heap
-    if (len >= MAX_FAST_STR_LEN) {
-        buf = kmalloc(len + 1, GFP_ATOMIC);
-        if (!buf) return false; // Allocation failed, bail out safely
-    }
+struct igloo_user_strs {
+    struct igloo_user_str s[IGLOO_USTR_SLOTS];
+};
 
-    // Read from user space into our buffer (whether stack or heap)
-    ret = strncpy_from_user(buf, (const char __user *)user_ptr, len + 1);
-    
-    if (ret == len) {
-        match = (memcmp(buf, pattern, len) == 0);
-    }
-
-    // Free the buffer if we allocated it dynamically
-    if (buf != stack_buf) {
-        kfree(buf);
-    }
-
-    return match;
+static inline bool str_filter_type(enum value_filter_type t)
+{
+    return t == SYSCALLS_HC_FILTER_STR_EXACT ||
+           t == SYSCALLS_HC_FILTER_STR_STARTSWITH ||
+           t == SYSCALLS_HC_FILTER_STR_ENDSWITH ||
+           t == SYSCALLS_HC_FILTER_STR_CONTAINS;
 }
 
-static inline bool check_str_startswith(long user_ptr, const char *pattern, int len) {
-    char stack_buf[MAX_FAST_STR_LEN];
-    char *buf = stack_buf;
-    bool match = false;
-    long ret;
-
-    // Basic sanity checks
-    if (!user_ptr || !pattern || len <= 0 || len >= MAX_SAFE_ALLOC) return false;
-
-    // If the length exceeds our safe stack buffer, allocate from the heap
-    if (len > MAX_FAST_STR_LEN) {
-        buf = kmalloc(len, GFP_ATOMIC);
-        if (!buf) return false;
-    }
-
-    // Only need to copy 'len' bytes to verify the prefix
-    ret = strncpy_from_user(buf, (const char __user *)user_ptr, len);
-    
-    // If it successfully copied 'len' non-null bytes, we can safely memcmp
-    if (ret == len) {
-        match = (memcmp(buf, pattern, len) == 0);
-    }
-
-    if (buf != stack_buf) {
-        kfree(buf);
-    }
-
-    return match;
+static inline bool str_filter_valid(const struct value_filter *f)
+{
+    return f->enabled && str_filter_type(f->type) && f->pattern &&
+           f->pattern_len > 0 && f->pattern_len < MAX_SAFE_ALLOC;
 }
 
-static inline bool check_str_endswith(long user_ptr, const char *pattern, int len) {
-    char stack_buf[MAX_FAST_STR_LEN];
-    char *buf = stack_buf;
-    bool match = false;
-    long ret;
+/* How many bytes of the guest string a filter looks at. These match what the
+ * filters read from user memory before they were changed to work on a copy:
+ * exact reads len+1 (pattern plus the terminating NUL), startswith reads len,
+ * endswith/contains read up to MAX_SAFE_ALLOC. */
+static inline u32 str_filter_need(const struct value_filter *f)
+{
+    switch (f->type) {
+    case SYSCALLS_HC_FILTER_STR_EXACT:      return f->pattern_len + 1;
+    case SYSCALLS_HC_FILTER_STR_STARTSWITH: return f->pattern_len;
+    default:                                return MAX_SAFE_ALLOC;
+    }
+}
 
-    if (!user_ptr || !pattern || len <= 0 || len >= MAX_SAFE_ALLOC) return false;
+static inline bool syscall_hook_has_str_filter(const struct syscall_hook *h)
+{
+    int i;
 
-    // Fast path: try to read the string into the stack buffer
-    ret = strncpy_from_user(buf, (const char __user *)user_ptr, MAX_FAST_STR_LEN);
-    if (ret < 0) return false;
+    for (i = 0; i < IGLOO_SYSCALL_MAXARGS; i++) {
+        if (str_filter_valid(&h->arg_filters[i]))
+            return true;
+    }
+    return str_filter_valid(&h->retval_filter);
+}
 
-    // If it completely filled the stack buffer, it might be longer.
-    // Allocate the maximum safe size and read again.
-    if (ret == MAX_FAST_STR_LEN) {
-        buf = kmalloc(MAX_SAFE_ALLOC, GFP_ATOMIC);
-        if (!buf) return false;
-        
-        ret = strncpy_from_user(buf, (const char __user *)user_ptr, MAX_SAFE_ALLOC);
-        if (ret < 0) {
-            kfree(buf);
-            return false;
+/*
+ * Copy up to s->cap bytes of the user string at uptr into s->buf. Copies page
+ * by page and stops after the page that holds the NUL, so it reads exactly the
+ * pages strncpy_from_user() would. May fault and sleep: call it only outside
+ * RCU / atomic sections.
+ */
+static inline void igloo_user_str_fetch(struct igloo_user_str *s, unsigned long uptr)
+{
+    u32 done = 0;
+
+    s->len = -1;
+    s->avail = 0;
+    while (done < s->cap) {
+        unsigned long at = uptr + done;
+        u32 chunk = min_t(u32, s->cap - done, PAGE_SIZE - (at & ~PAGE_MASK));
+        char *nul;
+
+        if (copy_from_user(s->buf + done, (const void __user *)at, chunk))
+            break;
+        nul = memchr(s->buf + done, '\0', chunk);
+        if (nul) {
+            s->len = nul - s->buf;
+            done = s->len;
+            break;
         }
+        done += chunk;
     }
-
-    // If the read string is at least as long as the pattern, check the suffix
-    if (ret >= len) {
-        match = (memcmp(buf + ret - len, pattern, len) == 0);
-    }
-
-    if (buf != stack_buf) {
-        kfree(buf);
-    }
-
-    return match;
+    s->avail = done;
 }
 
-static inline bool check_str_contains(long user_ptr, const char *pattern, int len) {
-    char stack_buf[MAX_FAST_STR_LEN];
-    char *buf = stack_buf;
-    bool match = false;
-    long ret;
+/* The filters. Each one gives the same answer the old strncpy_from_user()
+ * version gave for the same guest memory. */
+static inline bool check_str_exact(const struct igloo_user_str *s, const char *pattern, int len)
+{
+    /* old: strncpy_from_user(buf, p, len + 1) == len && memcmp */
+    return s->len == len && memcmp(s->buf, pattern, len) == 0;
+}
 
-    if (!user_ptr || !pattern || len <= 0 || len >= MAX_SAFE_ALLOC) return false;
+static inline bool check_str_startswith(const struct igloo_user_str *s, const char *pattern, int len)
+{
+    /* old: strncpy_from_user(buf, p, len) == len (len readable non-NUL bytes) && memcmp */
+    u32 have = s->len >= 0 ? (u32)s->len : s->avail;
 
-    // Fast path: try to read the string into the stack buffer
-    ret = strncpy_from_user(buf, (const char __user *)user_ptr, MAX_FAST_STR_LEN);
-    if (ret < 0) return false;
+    return have >= (u32)len && memcmp(s->buf, pattern, len) == 0;
+}
 
-    // If it completely filled the stack buffer, allocate max safe size and read again.
-    if (ret == MAX_FAST_STR_LEN) {
-        buf = kmalloc(MAX_SAFE_ALLOC, GFP_ATOMIC);
-        if (!buf) return false;
-        
-        ret = strncpy_from_user(buf, (const char __user *)user_ptr, MAX_SAFE_ALLOC);
-        if (ret < 0) {
-            kfree(buf);
-            return false;
-        }
-    }
+/* old: ret = strncpy_from_user(buf, p, MAX_SAFE_ALLOC): the string length if
+ * the NUL came first, MAX_SAFE_ALLOC if that many non-NUL bytes were read,
+ * -EFAULT otherwise. */
+static inline long str_bounded_len(const struct igloo_user_str *s)
+{
+    if (s->len >= 0)
+        return s->len;
+    return s->avail >= MAX_SAFE_ALLOC ? MAX_SAFE_ALLOC : -1;
+}
 
-    // If the read string is at least as long as the pattern, search inside it.
-    // strnstr is perfectly safe here because we guarantee it bounds-checks 'ret'.
-    if (ret >= len) {
-        match = (strnstr(buf, pattern, ret) != NULL);
-    }
+static inline bool check_str_endswith(const struct igloo_user_str *s, const char *pattern, int len)
+{
+    long n = str_bounded_len(s);
 
-    if (buf != stack_buf) {
-        kfree(buf);
-    }
+    return n >= len && memcmp(s->buf + n - len, pattern, len) == 0;
+}
 
-    return match;
+static inline bool check_str_contains(const struct igloo_user_str *s, const char *pattern, int len)
+{
+    long n = str_bounded_len(s);
+
+    return n >= len && strnstr(s->buf, pattern, n) != NULL;
 }
 
 /* Normalize syscall names by removing common prefixes like 'sys_', '_sys_', 'compat_sys_' */

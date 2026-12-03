@@ -27,6 +27,8 @@
 atomic_t global_syscall_hook_count = ATOMIC_INIT(0);
 atomic_t global_syscall_enter_hook_count = ATOMIC_INIT(0);
 atomic_t global_syscall_return_hook_count = ATOMIC_INIT(0);
+/* Hooks that have at least one string filter (see prefetch_user_strings()) */
+atomic_t global_syscall_str_filter_hook_count = ATOMIC_INIT(0);
 
 /* Global hash tables for organizing hooks */
 struct hlist_head syscall_hook_table[1024];                /* Main table indexed by hook pointer */
@@ -225,8 +227,12 @@ static inline void do_hyp(bool is_enter, struct syscall_event* args) {
                 (unsigned long)args, 0);
 }
 
-/* Check if a value matches a filter that is assumed to be enabled */
-static inline bool value_matches_filter(long value, const struct value_filter *filter)
+/* Check if a value matches a filter that is assumed to be enabled. For the
+ * string filters, ustr is the guest string copied before the RCU walk (NULL or
+ * not copied: no match). Nothing here may fault or sleep: it runs under
+ * rcu_read_lock(). */
+static inline bool value_matches_filter(long value, const struct value_filter *filter,
+                                        const struct igloo_user_str *ustr)
 {
     switch (filter->type) {
         case SYSCALLS_HC_FILTER_EXACT:
@@ -262,20 +268,20 @@ static inline bool value_matches_filter(long value, const struct value_filter *f
         case SYSCALLS_HC_FILTER_BITMASK_CLEAR:
             return (value & filter->bitmask) == 0;
         case SYSCALLS_HC_FILTER_STR_EXACT:
-            if (!value || !filter->pattern) return false;
-            return check_str_exact(value, filter->pattern, filter->pattern_len);
+            if (!value || !str_filter_valid(filter) || !ustr || !ustr->buf) return false;
+            return check_str_exact(ustr, filter->pattern, filter->pattern_len);
             
         case SYSCALLS_HC_FILTER_STR_STARTSWITH:
-            if (!value || !filter->pattern) return false;
-            return check_str_startswith(value, filter->pattern, filter->pattern_len);
+            if (!value || !str_filter_valid(filter) || !ustr || !ustr->buf) return false;
+            return check_str_startswith(ustr, filter->pattern, filter->pattern_len);
             
         case SYSCALLS_HC_FILTER_STR_ENDSWITH:
-            if (!value || !filter->pattern) return false;
-            return check_str_endswith(value, filter->pattern, filter->pattern_len);
+            if (!value || !str_filter_valid(filter) || !ustr || !ustr->buf) return false;
+            return check_str_endswith(ustr, filter->pattern, filter->pattern_len);
             
         case SYSCALLS_HC_FILTER_STR_CONTAINS:
-            if (!value || !filter->pattern) return false;
-            return check_str_contains(value, filter->pattern, filter->pattern_len);
+            if (!value || !str_filter_valid(filter) || !ustr || !ustr->buf) return false;
+            return check_str_contains(ustr, filter->pattern, filter->pattern_len);
         default:
             // Unknown filter type, assume no match
             return false;
@@ -286,7 +292,8 @@ static inline bool value_matches_filter(long value, const struct value_filter *f
 static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
                          const char *syscall_name, u32 syscall_name_hash,
                          u16 syscall_name_len,
-                         int argc, const unsigned long args[])
+                         int argc, const unsigned long args[],
+                         const struct igloo_user_strs *ustrs)
 {
     if (!hook->hook.enabled){
         return false;
@@ -328,7 +335,7 @@ static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
             if (f->type == SYSCALLS_HC_FILTER_EXACT) {
                 if (arg_val != f->value) return false;
             } else {
-                if (!value_matches_filter(arg_val, f)) return false;
+                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[0] : NULL)) return false;
             }
         }
     }
@@ -339,7 +346,7 @@ static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
             if (f->type == SYSCALLS_HC_FILTER_EXACT) {
                 if (arg_val != f->value) return false;
             } else {
-                if (!value_matches_filter(arg_val, f)) return false;
+                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[1] : NULL)) return false;
             }
         }
     }
@@ -350,7 +357,7 @@ static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
             if (f->type == SYSCALLS_HC_FILTER_EXACT) {
                 if (arg_val != f->value) return false;
             } else {
-                if (!value_matches_filter(arg_val, f)) return false;
+                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[2] : NULL)) return false;
             }
         }
     }
@@ -361,7 +368,7 @@ static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
             if (f->type == SYSCALLS_HC_FILTER_EXACT) {
                 if (arg_val != f->value) return false;
             } else {
-                if (!value_matches_filter(arg_val, f)) return false;
+                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[3] : NULL)) return false;
             }
         }
     }
@@ -372,7 +379,7 @@ static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
             if (f->type == SYSCALLS_HC_FILTER_EXACT) {
                 if (arg_val != f->value) return false;
             } else {
-                if (!value_matches_filter(arg_val, f)) return false;
+                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[4] : NULL)) return false;
             }
         }
     }
@@ -383,7 +390,7 @@ static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
             if (f->type == SYSCALLS_HC_FILTER_EXACT) {
                 if (arg_val != f->value) return false;
             } else {
-                if (!value_matches_filter(arg_val, f)) return false;
+                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[5] : NULL)) return false;
             }
         }
     }
@@ -392,10 +399,11 @@ static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
 
 static inline bool hook_matches_syscall_return(struct kernel_syscall_hook *hook, const char *syscall_name,
                                  u32 syscall_name_hash, u16 syscall_name_len, int argc,
-                                 const unsigned long args[], long retval)
+                                 const unsigned long args[], long retval,
+                                 const struct igloo_user_strs *ustrs)
 {
     struct value_filter *f;
-    if (!hook_matches_syscall(hook, syscall_name, syscall_name_hash, syscall_name_len, argc, args)){
+    if (!hook_matches_syscall(hook, syscall_name, syscall_name_hash, syscall_name_len, argc, args, ustrs)){
         return false;
     }
     f = &hook->hook.retval_filter;
@@ -405,7 +413,7 @@ static inline bool hook_matches_syscall_return(struct kernel_syscall_hook *hook,
     if (f->type == SYSCALLS_HC_FILTER_EXACT) {
         return retval == f->value;
     }
-    return value_matches_filter(retval, f);
+    return value_matches_filter(retval, f, ustrs ? &ustrs->s[IGLOO_USTR_RETVAL_SLOT] : NULL);
 }
 
 // Unified syscall hook processing function
@@ -424,6 +432,107 @@ static inline void capture_syscall_event(struct syscall_event *dest,
     if (!is_entry) dest->retval = retval;
 }
 
+/* Raise the copy size of each string slot to what this hook's filters need. */
+static inline void note_str_needs(const struct kernel_syscall_hook *hook, bool is_entry,
+                                  int argc, u32 need[IGLOO_USTR_SLOTS])
+{
+    const struct value_filter *f;
+    int i;
+
+    for (i = 0; i < IGLOO_SYSCALL_MAXARGS && i < argc; i++) {
+        f = &hook->hook.arg_filters[i];
+        if (str_filter_valid(f))
+            need[i] = max(need[i], str_filter_need(f));
+    }
+    f = &hook->hook.retval_filter;
+    if (!is_entry && str_filter_valid(f))
+        need[IGLOO_USTR_RETVAL_SLOT] = max(need[IGLOO_USTR_RETVAL_SLOT], str_filter_need(f));
+}
+
+static inline bool hook_may_apply(const struct kernel_syscall_hook *hook, bool is_entry,
+                                  const char *normsc, u32 name_hash, u16 name_len)
+{
+    if (!hook->hook.enabled || !(is_entry ? hook->hook.on_enter : hook->hook.on_return))
+        return false;
+    if (hook->hook.on_all)
+        return true;
+    return normsc && hook->normalized_name_hash == name_hash &&
+           hook->normalized_name_len == name_len &&
+           strcmp(hook->normalized_name, normsc) == 0;
+}
+
+/*
+ * String filters compare against guest memory, and copying guest memory can
+ * fault and sleep, which is not allowed under rcu_read_lock(). So before the
+ * hook lists are walked under RCU, find out which arguments the candidate
+ * hooks' string filters look at (and how many bytes of each), drop the lock,
+ * and copy those strings once. The walk then matches against the copies.
+ *
+ * Returns NULL when no candidate hook has a string filter (the common case,
+ * and always when no such hook is registered), or when allocation fails, in
+ * which case string filters do not match (as before on allocation failure).
+ * A hook registered between this walk and the matching walk finds no copy for
+ * its slot and does not match this one in-flight syscall.
+ */
+static noinline struct igloo_user_strs *prefetch_user_strings(bool is_entry, const char *normsc,
+                                                     u32 name_hash, u16 name_len,
+                                                     int argc, const unsigned long args[],
+                                                     long retval)
+{
+    struct kernel_syscall_hook *hook;
+    struct igloo_user_strs *ustrs;
+    u32 need[IGLOO_USTR_SLOTS] = { 0 };
+    u32 total = 0;
+    char *p;
+    int i;
+
+    if (atomic_read(&global_syscall_str_filter_hook_count) == 0)
+        return NULL;
+
+    rcu_read_lock();
+    hlist_for_each_entry_rcu(hook, &syscall_all_hooks, name_hlist) {
+        if (hook_may_apply(hook, is_entry, normsc, name_hash, name_len))
+            note_str_needs(hook, is_entry, argc, need);
+    }
+    if (normsc) {
+        hash_for_each_possible_rcu(syscall_name_table, hook, name_hlist, name_hash) {
+            if (hook_may_apply(hook, is_entry, normsc, name_hash, name_len))
+                note_str_needs(hook, is_entry, argc, need);
+        }
+    }
+    rcu_read_unlock();
+
+    /* need[i] is only set for i < argc (args[] past argc is not filled in) */
+    for (i = 0; i < IGLOO_USTR_SLOTS; i++) {
+        if (!need[i])
+            continue;
+        if (!(i == IGLOO_USTR_RETVAL_SLOT ? (unsigned long)retval :
+              igloo_syscall_arg_value(args, i)))
+            need[i] = 0;    /* a NULL pointer never matches a string filter */
+        total += need[i];
+    }
+    if (!total)
+        return NULL;
+
+    ustrs = kzalloc(sizeof(*ustrs) + total, GFP_KERNEL);
+    if (!ustrs)
+        return NULL;
+    p = (char *)(ustrs + 1);
+    for (i = 0; i < IGLOO_USTR_SLOTS; i++) {
+        unsigned long uptr;
+
+        if (!need[i])
+            continue;
+        uptr = i == IGLOO_USTR_RETVAL_SLOT ? (unsigned long)retval :
+               igloo_syscall_arg_value(args, i);
+        ustrs->s[i].buf = p;
+        ustrs->s[i].cap = need[i];
+        igloo_user_str_fetch(&ustrs->s[i], uptr);
+        p += need[i];
+    }
+    return ustrs;
+}
+
 static long process_syscall_hooks(
     bool is_entry,
     const char *syscall_name,
@@ -437,7 +546,8 @@ static long process_syscall_hooks(
     struct syscall_event stack_batch[IGLOO_STACK_BATCH_SIZE];
     struct syscall_event *batch = stack_batch;
     struct syscall_event template_event;
-    
+    struct igloo_user_strs *ustrs;
+
     struct kernel_syscall_hook *hook;
     int match_count = 0;
     int capacity = IGLOO_STACK_BATCH_SIZE;
@@ -464,13 +574,16 @@ static long process_syscall_hooks(
     normsc = name_info.normalized_name;
     name_hash = name_info.normalized_hash;
     name_len = name_info.normalized_len;
+    /* Copy any guest strings the string filters need now, while we may still
+     * sleep; nothing under the rcu_read_lock() below touches user memory. */
+    ustrs = prefetch_user_strings(is_entry, normsc, name_hash, name_len, argc, args, orig_ret);
     rcu_read_lock();
     // 1. Check the "match all syscalls" list first
     if (!hlist_empty(&syscall_all_hooks)) {
         hlist_for_each_entry_rcu(hook, &syscall_all_hooks, name_hlist) {
              bool matches = is_entry ? 
-                (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args)) :
-                (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret));
+                (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, ustrs)) :
+                (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret, ustrs));
             if (matches) {
                 if (match_count < IGLOO_STACK_BATCH_SIZE) {
                      if (unlikely(!template_initialized)) {
@@ -488,8 +601,8 @@ static long process_syscall_hooks(
     if (normsc) {
         hash_for_each_possible_rcu(syscall_name_table, hook, name_hlist, name_hash) {
             bool matches = is_entry ? 
-                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args)) :
-                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret));
+                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, ustrs)) :
+                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret, ustrs));
             if (matches) {
                 if (match_count < IGLOO_STACK_BATCH_SIZE) {
                      if (unlikely(!template_initialized)) {
@@ -530,8 +643,8 @@ static long process_syscall_hooks(
             if (!hlist_empty(&syscall_all_hooks)) {
                 hlist_for_each_entry_rcu(hook, &syscall_all_hooks, name_hlist) {
                     bool matches = is_entry ? 
-                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args)) :
-                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret));
+                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, ustrs)) :
+                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret, ustrs));
                     
                     if (matches && match_count < capacity) {
                         capture_syscall_event(&batch[match_count], hook, &template_event, is_entry, modified_ret);
@@ -544,8 +657,8 @@ static long process_syscall_hooks(
             if (normsc) {
                 hash_for_each_possible_rcu(syscall_name_table, hook, name_hlist, name_hash) {
                     bool matches = is_entry ? 
-                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args)) :
-                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret));
+                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, ustrs)) :
+                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret, ustrs));
                     
                     if (matches && match_count < capacity) {
                         capture_syscall_event(&batch[match_count], hook, &template_event, is_entry, modified_ret);
@@ -556,6 +669,8 @@ static long process_syscall_hooks(
             rcu_read_unlock();
         }
     }
+
+    kfree(ustrs);
 
     // 4. Process Events
     for (i = 0; i < match_count; i++) {
