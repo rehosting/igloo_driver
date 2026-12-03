@@ -3,6 +3,8 @@
 #include <linux/slab.h>
 #include <linux/net.h>
 #include <linux/file.h>
+#include <linux/version.h>
+#include <net/sock.h>
 #include "portal_devfs.h"
 #include "portal_mmap.h"
 
@@ -144,6 +146,60 @@ static int igloo_sockfs_proxy_release(struct socket *sock) {
     return ret;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+/* sock_no_setsockopt/getsockopt were removed in 5.9 (the core now checks for
+ * NULL), but give the ops table a real stub anyway so no slot is ever NULL. */
+static int igloo_sockfs_no_setsockopt(struct socket *sock, int level, int optname,
+                                      sockptr_t optval, unsigned int optlen)
+{
+    return -EOPNOTSUPP;
+}
+
+static int igloo_sockfs_no_getsockopt(struct socket *sock, int level, int optname,
+                                      char __user *optval, int __user *optlen)
+{
+    return -EOPNOTSUPP;
+}
+#endif
+
+/*
+ * Every proto_ops slot the socket layer may call without a NULL check gets
+ * the kernel's "not supported" stub, so a guest program that calls an op the
+ * Python model does not provide (setsockopt, getsockname, listen, accept,
+ * ioctl, shutdown, mmap, socketpair, ...) gets an error instead of a jump to
+ * address 0. The model's handlers are then laid over these.
+ * Slots the core checks for NULL before use (compat_ioctl, gettstamp,
+ * splice_read, set_peek_off, peek_len, read_sock, ...) stay NULL, which is
+ * how the core spells "not supported" for them.
+ */
+static void igloo_sockfs_default_ops(struct proto_ops *ops, int family)
+{
+    ops->family     = family;
+    ops->release    = igloo_sockfs_proxy_release;
+    ops->bind       = sock_no_bind;
+    ops->connect    = sock_no_connect;
+    ops->socketpair = sock_no_socketpair;
+    ops->accept     = sock_no_accept;
+    ops->getname    = sock_no_getname;
+    ops->poll       = igloo_sockfs_proxy_poll;
+    ops->ioctl      = sock_no_ioctl;
+    ops->listen     = sock_no_listen;
+    ops->shutdown   = sock_no_shutdown;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+    ops->setsockopt = igloo_sockfs_no_setsockopt;
+    ops->getsockopt = igloo_sockfs_no_getsockopt;
+#else
+    ops->setsockopt = sock_no_setsockopt;
+    ops->getsockopt = sock_no_getsockopt;
+#endif
+    ops->sendmsg    = sock_no_sendmsg;
+    ops->recvmsg    = sock_no_recvmsg;
+    ops->mmap       = sock_no_mmap;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
+    ops->sendpage   = sock_no_sendpage;
+#endif
+}
+
 void handle_op_sockfs_create_socket(portal_region *mem_region) {
     struct portal_sockfs_create_req *req = (void *)PORTAL_DATA(mem_region);
     struct portal_sockfs_entry *pe;
@@ -157,14 +213,18 @@ void handle_op_sockfs_create_socket(portal_region *mem_region) {
     pe->hf_id = req->hf_id;
     pe->python_release = req->ops.release;
 
-    // 1. Map socket protocol operations to our Python FFI pointers
-    pe->pops.family = req->family;
-    pe->pops.bind = req->ops.bind;
-    pe->pops.connect = req->ops.connect;
-    pe->pops.sendmsg = req->ops.sendmsg;
-    pe->pops.recvmsg = req->ops.recvmsg;
-    pe->pops.release = igloo_sockfs_proxy_release;
-    pe->pops.poll = igloo_sockfs_proxy_poll;
+    // 1. Start from a complete ops table of "not supported" stubs, then map
+    //    the operations the Python model provides onto its FFI trampolines.
+    //    The model may leave any of them NULL.
+    igloo_sockfs_default_ops(&pe->pops, req->family);
+    if (req->ops.bind)
+        pe->pops.bind = req->ops.bind;
+    if (req->ops.connect)
+        pe->pops.connect = req->ops.connect;
+    if (req->ops.sendmsg)
+        pe->pops.sendmsg = req->ops.sendmsg;
+    if (req->ops.recvmsg)
+        pe->pops.recvmsg = req->ops.recvmsg;
     
     // 2. Allocate a true kernel socket object
     sock = sock_alloc();
