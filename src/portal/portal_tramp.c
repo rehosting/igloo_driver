@@ -9,15 +9,93 @@
 #include <linux/version.h>
 #include "portal_tramp.h"
 
+#include "portal_tramp_regs.h"
+
 /*
- * A trampoline is an empty function: the probe registered on it below is what
- * reaches the host. The asm keeps it a few instructions long (kprobes must not
- * land on a bare return or branch) and different from its neighbours.
+ * A trampoline is a kernel function address the host puts in a function
+ * pointer slot (file operations, sysctl handlers, MTD ops, ...). A call to it
+ * reaches the host as IGLOO_HYP_TRAMP_HIT(id, struct pt_regs *): the host
+ * reads the call's arguments from the pt_regs and leaves its result there.
+ */
+#ifdef PORTAL_TRAMP_DIRECT
+
+/*
+ * Direct trampolines: each one is a real function that builds that pt_regs
+ * itself (portal_tramp_regs.h) and makes the hypercall. Nothing is registered
+ * per trampoline, so handing one out costs no kprobe and needs no
+ * CONFIG_KPROBES, and a call runs in its caller's context instead of a probe
+ * handler's.
+ *
+ * notrace: nothing should ever trace these, and 8192 ftrace call sites would
+ * only add to module load. noinline: the pt_regs frame lives here once, not
+ * in every trampoline.
+ */
+#define PORTAL_TRAMP_PARAMS \
+    unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3, \
+    unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7
+
+static void *get_portal_tramp_fn(int id);
+
+static noinline notrace portal_tramp_ret_t
+portal_tramp_hit(int id, PORTAL_TRAMP_PARAMS)
+{
+    struct pt_regs regs;
+    unsigned long stk[PORTAL_TRAMP_STK_WORDS];
+    const unsigned long args[PORTAL_TRAMP_NARGS] = { a0, a1, a2, a3, a4, a5, a6, a7 };
+
+    portal_tramp_fill_regs(&regs, stk, args, (unsigned long)get_portal_tramp_fn(id));
+    igloo_portal(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)&regs);
+    return portal_tramp_regs_ret(&regs);
+}
+
+#define PORTAL_TRAMP_FN(n) \
+    portal_tramp_ret_t notrace portal_tramp_fn_##n(PORTAL_TRAMP_PARAMS); \
+    portal_tramp_ret_t notrace portal_tramp_fn_##n(PORTAL_TRAMP_PARAMS) \
+    { return portal_tramp_hit(0x##n, a0, a1, a2, a3, a4, a5, a6, a7); }
+
+#else /* !PORTAL_TRAMP_DIRECT */
+
+/*
+ * Probed trampolines, for architectures portal_tramp_regs.h does not know: a
+ * trampoline is an empty function, and the probe registered on it below is
+ * what reaches the host. The asm keeps it a few instructions long (kprobes
+ * must not land on a bare return or branch) and different from its
+ * neighbours.
  */
 #define PORTAL_TRAMP_FN(n) \
     void portal_tramp_fn_##n(void); \
     void portal_tramp_fn_##n(void) { asm volatile("nop\n\tnop\n\tnop\n\tnop" : : "i"(0x##n)); }
+
+#endif /* PORTAL_TRAMP_DIRECT */
+
 #include "portal_tramp_gen.h"
+
+// API to get a trampoline function pointer by index
+static void *get_portal_tramp_fn(int id)
+{
+    if (id < 0 || id >= PORTAL_TRAMPOLINE_COUNT)
+        return NULL;
+    return portal_tramp_table[id];
+}
+
+static atomic_t tramp_id_counter = ATOMIC_INIT(0);
+
+#ifdef PORTAL_TRAMP_DIRECT
+
+// Returns trampoline id on success, <0 on error
+int portal_tramp_generate(void)
+{
+    int id = atomic_inc_return(&tramp_id_counter) - 1;
+
+    if (id >= PORTAL_TRAMPOLINE_COUNT) {
+        printk(KERN_EMERG "portal_tramp_generate: failed, all %d trampolines in use\n",
+               PORTAL_TRAMPOLINE_COUNT);
+        return -ENOENT;
+    }
+    return id;
+}
+
+#else /* !PORTAL_TRAMP_DIRECT */
 
 /* We ALWAYS include kprobes as the universal fallback */
 #include <linux/kprobes.h>
@@ -41,16 +119,6 @@
     #define USE_FTRACE
     #include <linux/ftrace.h>
 #endif
-
-// API to get a trampoline function pointer by index
-static inline void *get_portal_tramp_fn(int id)
-{
-    if (id < 0 || id >= PORTAL_TRAMPOLINE_COUNT)
-        return NULL;
-    return portal_tramp_table[id];
-}
-
-static atomic_t tramp_id_counter = ATOMIC_INIT(0);
 
 struct portal_tramp_entry {
     int tramp_id;
@@ -168,6 +236,8 @@ success:
     tramp_entries[id] = entry;
     return id;
 }
+
+#endif /* PORTAL_TRAMP_DIRECT */
 
 void handle_op_tramp_generate(portal_region *mem_region)
 {
