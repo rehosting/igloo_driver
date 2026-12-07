@@ -92,11 +92,25 @@ void handle_op_register_syscall_hook(portal_region *mem_region)
     mem_region->header.size = (unsigned long)kernel_hook;
     mem_region->header.op = HYPER_RESP_READ_NUM;
 }
+// RCU callback: free a hook and its filter patterns once no reader can see it.
+// The patterns are read under rcu_read_lock() by the matchers
+// (syscalls_hc.c, check_str_*), so they must outlive the grace period too.
+static void free_syscall_hook_rcu(struct rcu_head *head)
+{
+    struct kernel_syscall_hook *hook_ptr =
+        container_of(head, struct kernel_syscall_hook, rcu);
+    int i;
+
+    for (i = 0; i < IGLOO_SYSCALL_MAXARGS; i++)
+        kfree(hook_ptr->hook.arg_filters[i].pattern);
+    kfree(hook_ptr->hook.retval_filter.pattern);
+    kfree(hook_ptr);
+}
+
 // Worker function for deferred unregistration
 static void unregister_syscall_deferred(struct work_struct *work)
 {
     struct kernel_syscall_hook *hook_ptr = container_of(work, struct kernel_syscall_hook, unregister_work);
-    int i = 0;
     // 1. Immediately disable the hook (redundant but safe)
     hook_ptr->hook.enabled = false;
 
@@ -125,17 +139,10 @@ static void unregister_syscall_deferred(struct work_struct *work)
         atomic_dec(&global_syscall_str_filter_hook_count);
     }
 
-    for (i = 0; i < IGLOO_SYSCALL_MAXARGS; i++) {
-        if (hook_ptr->hook.arg_filters[i].pattern) {
-            kfree(hook_ptr->hook.arg_filters[i].pattern);
-        }
-    }
-    if (hook_ptr->hook.retval_filter.pattern) {
-        kfree(hook_ptr->hook.retval_filter.pattern);
-    }
-
-    // 4. Free memory safely using RCU
-    kfree_rcu(hook_ptr, rcu);
+    // 4. Free the hook and its filter patterns after the grace period. A
+    // syscall already inside the RCU walk may still be matching against the
+    // patterns, so they cannot be freed here.
+    call_rcu(&hook_ptr->rcu, free_syscall_hook_rcu);
 
     // printk(KERN_INFO "IGLOO: Unregistered syscall hook %p (deferred)\n", hook_ptr);
 }
