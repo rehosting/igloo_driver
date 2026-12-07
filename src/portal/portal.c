@@ -156,9 +156,28 @@ int igloo_portal_init(void)
     igloo_hypercall2(IGLOO_HYPER_REGISTER_MEM_REGION, (unsigned long) PAGE_SIZE - sizeof(region_header), 0);
     igloo_hypercall2(IGLOO_HYPER_ENABLE_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, 0);
     igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, 1, 0);
-    /* Not fatal: without it, deferred pseudofiles are only retried when the
-     * host has other work. */
+    return 0;
+}
+
+static bool portal_netdev_nb_registered;
+
+/*
+ * Called last in init_module(), once nothing after it can fail: a notifier
+ * left registered by a failed init would call into freed module text at the
+ * next netdev event. Not fatal: without it, deferred pseudofiles are only
+ * retried when the host has other work.
+ */
+void igloo_portal_netdev_init(void)
+{
     if (register_netdevice_notifier(&portal_netdev_nb))
         pr_warn("igloo: portal netdev notifier not registered\n");
-    return 0;
+    else
+        portal_netdev_nb_registered = true;
+}
+
+void igloo_portal_netdev_exit(void)
+{
+    if (portal_netdev_nb_registered)
+        unregister_netdevice_notifier(&portal_netdev_nb);
+    portal_netdev_nb_registered = false;
 }

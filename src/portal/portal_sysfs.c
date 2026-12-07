@@ -239,6 +239,17 @@ static struct portal_sysfs_dir *find_sysfs_dir_by_id(int id)
     return NULL;
 }
 
+static struct portal_sysfs_entry *portal_sysfs_entry_by_attr(const void *attr)
+{
+    struct portal_sysfs_entry *pe;
+
+    list_for_each_entry(pe, &sysfs_entry_list, list) {
+        if (&pe->kattr.attr == attr)
+            return pe;
+    }
+    return NULL;
+}
+
 static bool portal_sysfs_name_ok(const char *name)
 {
     return name[0] && !strchr(name, '/') &&
@@ -681,7 +692,7 @@ static int portal_sysfs_create_file(struct portal_sysfs_create_req *req, int *id
     struct kernfs_node *kn_dir, *kn_old;
     struct kobject *kobj;
     bool gone;
-    struct portal_sysfs_entry *pe;
+    struct portal_sysfs_entry *pe, *pe_old = NULL;
     char *entry_name = req->path;
     int ret;
 
@@ -734,26 +745,8 @@ static int portal_sysfs_create_file(struct portal_sysfs_create_req *req, int *id
         goto out_dir;
     }
 
-    /* Replace only files. An existing dir or link named as a file is a
-     * config error; removing it would tear a kernel object out of sysfs. */
-    kn_old = internal_kernfs_find_and_get_ns(kn_dir, entry_name, NULL);
-    if (kn_old) {
-        if (kernfs_type(kn_old) != KERNFS_FILE) {
-            pr_info("portal_sysfs: refusing file '%s': a kernel dir/link has that name\n",
-                    entry_name);
-            ret = -EOPNOTSUPP;
-        } else if (!req->replace) {
-            ret = -EEXIST;
-        } else {
-            pr_info("portal_sysfs: replacing existing file '%s'\n", entry_name);
-            internal_kernfs_remove(kn_old);
-            ret = 0;
-        }
-        internal_kernfs_put(kn_old);
-        if (ret)
-            goto out_dir;
-    }
-
+    /* Allocate before touching an existing file, so running out of memory
+     * can't leave a replaced kernel file removed with nothing in its place. */
     pe = kzalloc(sizeof(*pe), GFP_KERNEL);
     if (!pe) {
         ret = -ENOMEM;
@@ -773,6 +766,40 @@ static int portal_sysfs_create_file(struct portal_sysfs_create_req *req, int *id
     // These pointers MUST be valid in the kernel's address space.
     pe->kattr.show = req->ops.show;
     pe->kattr.store = req->ops.store;
+
+    /* Replace only files. An existing dir or link named as a file is a
+     * config error; removing it would tear a kernel object out of sysfs. */
+    kn_old = internal_kernfs_find_and_get_ns(kn_dir, entry_name, NULL);
+    if (kn_old) {
+        if (kernfs_type(kn_old) != KERNFS_FILE) {
+            pr_info("portal_sysfs: refusing file '%s': a kernel dir/link has that name\n",
+                    entry_name);
+            ret = -EOPNOTSUPP;
+        } else if (!req->replace) {
+            ret = -EEXIST;
+        } else {
+            /* A sysfs file's priv is its attribute: if it is one of ours,
+             * forget that entry once the file is gone. kernfs_remove()
+             * drains the file's active references, so no show()/store() is
+             * running on it when we free it. */
+            pe_old = portal_sysfs_entry_by_attr(kn_old->priv);
+            pr_info("portal_sysfs: replacing existing %sfile '%s'\n",
+                    pe_old ? "portal " : "", entry_name);
+            internal_kernfs_remove(kn_old);
+            ret = 0;
+        }
+        internal_kernfs_put(kn_old);
+        if (ret) {
+            kfree(pe->name);
+            kfree(pe);
+            goto out_dir;
+        }
+        if (pe_old) {
+            list_del(&pe_old->list);
+            kfree(pe_old->name);
+            kfree(pe_old);
+        }
+    }
 
     ret = portal_sysfs_add_file(kn_dir, kobj, pdir->group, &pe->kattr.attr);
     if (ret) {
