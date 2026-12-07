@@ -126,6 +126,7 @@ struct portal_sysfs_create_req {
     int parent_id;
     int replace;
     umode_t mode;
+    int host_abi;   /* PORTAL_PSEUDOFILE_ABI from hosts that decode errnos; 0 from older ones */
 };
 
 /*
@@ -585,12 +586,13 @@ void handle_op_sysfs_create_file(portal_region *mem_region)
     int ret;
 
     req->path[PROCFS_MAX_PATH - 1] = '\0';
+    portal_check_host_abi(req->host_abi, "portal_sysfs");
     mutex_lock(&portal_sysfs_lock);
     ret = portal_sysfs_create_file(req, &id);
     mutex_unlock(&portal_sysfs_lock);
 
     if (ret) {
-        portal_reply_errno(mem_region, ret);
+        portal_reply_pseudofile_error(mem_region, ret, req->host_abi);
         return;
     }
     mem_region->header.size = id;
@@ -698,12 +700,13 @@ void handle_op_sysfs_create_or_lookup_dir(portal_region *mem_region)
     int ret;
 
     req->path[PROCFS_MAX_PATH - 1] = '\0';
+    portal_check_host_abi(req->host_abi, "portal_sysfs");
     mutex_lock(&portal_sysfs_lock);
     ret = portal_sysfs_lookup_dir(req, &id);
     mutex_unlock(&portal_sysfs_lock);
 
     if (ret) {
-        portal_reply_errno(mem_region, ret);
+        portal_reply_pseudofile_error(mem_region, ret, req->host_abi);
         return;
     }
     mem_region->header.size = id;
