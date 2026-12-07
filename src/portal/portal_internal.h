@@ -135,13 +135,12 @@ static inline void portal_reply_pseudofile_error(portal_region *mem_region, int 
     } while (0)
 
 /*
- * Bits in the portal interrupt word (portal.c). The host sets
- * PORTAL_INTERRUPT_PENDING when it has queued work; the kernel ORs in event
- * bits so the host can react to things it can't see itself. Any non-zero
- * value makes the next syscall take a portal interrupt window.
+ * Portal interrupts (portal.c). The host writes portal_interrupt (non-zero:
+ * open a window at the next syscall); the guest raises event bits in a word
+ * of its own and hands them to the host as the second argument of
+ * IGLOO_HYPER_PORTAL_INTERRUPT. Bit numbers are part of the host contract.
  */
-#define PORTAL_INTERRUPT_PENDING 0x1ULL
-#define PORTAL_INTERRUPT_NETDEV  0x2ULL  /* a netdev was registered/renamed in init_net */
-void portal_raise_interrupt(uint64_t bits);
+#define PORTAL_EVENT_NETDEV_BIT 1  /* 0x2: a netdev was registered/renamed in init_net */
+void portal_raise_event(int bit);
 
 #endif /* __PORTAL_INTERNAL_H__ */
