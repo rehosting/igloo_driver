@@ -271,10 +271,12 @@ void handle_op_sockfs_create_socket(portal_region *mem_region) {
         goto fail;
     }
 
-    // The model's release is wired only once the socket can reach the
-    // guest, so the error paths above never call into the model for a socket
-    // the guest never saw.
+    // The model's release and poll are wired only once the socket can reach
+    // the guest, so the error paths above never call into the model for a
+    // socket the guest never saw. A model without poll keeps the
+    // always-ready fallback in igloo_sockfs_proxy_poll().
     pe->python_release = req->ops.release;
+    pe->python_poll = req->ops.poll;
 
     fd_install(fd, sfile);
 
