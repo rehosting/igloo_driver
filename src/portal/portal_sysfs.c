@@ -87,6 +87,7 @@ static sysfs_add_file_mode_ns_t internal_sysfs_add_file_mode_ns;
  * kobj_attribute-compatible layout; resolved once. */
 static const struct sysfs_ops *portal_dev_sysfs_ops;
 static const struct sysfs_ops *portal_class_sysfs_ops;
+static const struct sysfs_ops *portal_module_sysfs_ops;
 
 static bool portal_sysfs_have_add_file(void);
 
@@ -119,10 +120,13 @@ static int resolve_sysfs_symbols(void)
     if (!portal_dev_sysfs_ops && get_ktype(&platform_bus.kobj))
         portal_dev_sysfs_ops = get_ktype(&platform_bus.kobj)->sysfs_ops;
     portal_class_sysfs_ops = (const struct sysfs_ops *)kallsyms_lookup_name("class_sysfs_ops");
-    if (!portal_dev_sysfs_ops || !portal_class_sysfs_ops)
-        pr_info("portal_sysfs: device/class sysfs_ops not resolved (dev=%p class=%p); "
-                "files under those kobjects will be refused\n",
-                portal_dev_sysfs_ops, portal_class_sysfs_ops);
+    /* Static in kernel/params.c; without it, files under /sys/module/<m>/ are
+     * refused (fails closed). */
+    portal_module_sysfs_ops = (const struct sysfs_ops *)kallsyms_lookup_name("module_sysfs_ops");
+    if (!portal_dev_sysfs_ops || !portal_class_sysfs_ops || !portal_module_sysfs_ops)
+        pr_info("portal_sysfs: device/class/module sysfs_ops not resolved "
+                "(dev=%p class=%p module=%p); files under those kobjects will be refused\n",
+                portal_dev_sysfs_ops, portal_class_sysfs_ops, portal_module_sysfs_ops);
 
 #ifdef PORTAL_HAVE_ADD_FILE_MODE_NS
     internal_sysfs_add_file_mode_ns =
@@ -399,13 +403,23 @@ static struct kernfs_node *portal_dir_kn_get(struct portal_sysfs_dir *dir)
 
 /*
  * S7: files are kobj_attributes, and sysfs dispatches reads and writes through
- * the PARENT kobject's ktype->sysfs_ops. Only ops that end in
- * attr->show(obj, attr, buf) with the {attr, show, store} layout are safe:
- * kobj_sysfs_ops (exported), dev_sysfs_ops (device_attribute) and
- * class_sysfs_ops (class_attribute). Others call show(obj, buf) (bus, driver,
- * block queue, cpufreq), swap arguments (module), or container_of() into a
- * bigger attribute (ext4 and friends); with those the model's buf argument is
- * a stale register and show() writes a page to it. Refuse them.
+ * the PARENT kobject's ktype->sysfs_ops. Only ops that end in a call with
+ * the model's buf (and count) in the same argument slots as
+ * kobj_attribute's show(kobj, attr, buf) / store(kobj, attr, buf, count), on
+ * an attribute that starts with the same {attr, show, store} layout, are safe:
+ *   - kobj_sysfs_ops (exported), dev_sysfs_ops (device_attribute) and
+ *     class_sysfs_ops (class_attribute): same layout and slots;
+ *   - module_sysfs_ops (module_attribute): module_attr_show() calls
+ *     show(mattr, mk, buf) and store(mattr, mk, buf, count) (4.10
+ *     kernel/params.c:939, 6.13 :905). The first two arguments are swapped
+ *     and typed differently, but buf and count are where the model reads
+ *     them, and module_attribute begins {attr, show, store}. Portal models
+ *     only use buf/count, so this is what main did and it is kept (M1 first
+ *     refused it).
+ * Others call show(obj, buf) (bus, driver, block queue, cpufreq) or
+ * container_of() into a bigger attribute (ext4 and friends); with those the
+ * model's buf argument is a stale register and show() writes a page to it.
+ * Refuse them.
  *
  * Alternative considered: give portal files their own kernfs_ops via
  * __kernfs_create_file(), so the parent's sysfs_ops never run. It would let
@@ -413,8 +427,8 @@ static struct kernfs_node *portal_dir_kn_get(struct portal_sysfs_dir *dir)
  * in 4.15, others since), it isn't part of the sysfs API, and the kernel's own
  * sysfs_remove_file()/group code would then meet a file that isn't a sysfs
  * attribute. The allowlist keeps the portal on the sysfs API, covers every
- * dir firmware normally reads (/sys/kernel, /sys/class/..., /sys/devices/...),
- * and fails closed.
+ * dir firmware normally reads (/sys/kernel, /sys/class/..., /sys/devices/...,
+ * /sys/module/...), and fails closed.
  */
 static bool portal_sysfs_ops_compatible(struct kobject *kobj)
 {
@@ -427,7 +441,19 @@ static bool portal_sysfs_ops_compatible(struct kobject *kobj)
         return false;
     return ops == &kobj_sysfs_ops ||
            (portal_dev_sysfs_ops && ops == portal_dev_sysfs_ops) ||
-           (portal_class_sysfs_ops && ops == portal_class_sysfs_ops);
+           (portal_class_sysfs_ops && ops == portal_class_sysfs_ops) ||
+           (portal_module_sysfs_ops && ops == portal_module_sysfs_ops);
+}
+
+/* The kobject of a loadable module (/sys/module/<m> after insmod). Built-in
+ * modules' kobjects (made for their parameters) have mk->mod == NULL and are
+ * never released. */
+static bool portal_kobj_is_loadable_module(struct kobject *kobj)
+{
+    if (!portal_module_sysfs_ops || !get_ktype(kobj) ||
+        get_ktype(kobj)->sysfs_ops != portal_module_sysfs_ops)
+        return false;
+    return container_of(kobj, struct module_kobject, kobj)->mod != NULL;
 }
 
 static bool portal_sysfs_have_add_file(void)
@@ -484,14 +510,19 @@ static bool portal_kobj_is_ours(struct kobject *kobj)
  * May the portal add a (permanent) child dir under @kobj? kobject_add() makes
  * the child hold a reference on its parent, so the parent's release can never
  * run. That is harmless where release just frees (devices, classes, plain and
- * kset kobjects: the kobj/dev/class sysfs_ops), but some owners block until
- * the last put: mod_kobject_put() on rmmod, cpufreq_policy_put_kobj() on CPU
- * offline, ext4/f2fs/btrfs/cpuidle on unmount or teardown. Those kobjects all
- * have their own sysfs_ops, so the file allowlist doubles as the dir rule.
+ * kset kobjects: the kobj/dev/class sysfs_ops, and built-in modules, which are
+ * never released), but some owners block until the last put:
+ * mod_kobject_put() on rmmod, cpufreq_policy_put_kobj() on CPU offline,
+ * ext4/f2fs/btrfs/cpuidle on unmount or teardown. Apart from loadable
+ * modules, those kobjects all have their own sysfs_ops, so the file allowlist
+ * doubles as the dir rule. Files are fine anywhere on the allowlist: a file
+ * holds no reference on its kobject.
  */
 static bool portal_may_parent_dir(struct kobject *kobj)
 {
-    return portal_kobj_is_ours(kobj) || portal_sysfs_ops_compatible(kobj);
+    if (portal_kobj_is_ours(kobj))
+        return true;
+    return portal_sysfs_ops_compatible(kobj) && !portal_kobj_is_loadable_module(kobj);
 }
 
 /* Result of resolving one path component. */
