@@ -7,13 +7,23 @@
 #include <linux/netdevice.h>
 #include <net/net_namespace.h>
 
+/*
+ * Two words, one writer each, so neither side ever read-modify-writes memory
+ * the other side writes (on SMP that loses wakeups: a 64-bit RMW is two
+ * accesses on 32-bit guests, and the host can't do atomics on guest memory).
+ *
+ * portal_interrupt: written only by the host (PENDING to ask for a window, 0
+ *   when the window starts). The guest only reads it.
+ * portal_events: written only by the guest, with atomic bit ops. The guest
+ *   takes the bits with xchg() when it opens a window and passes them to the
+ *   host as the hypercall's second argument, so the host never writes them.
+ */
 uint64_t portal_interrupt = 0;
+static unsigned long portal_events;
 
-void portal_raise_interrupt(uint64_t bits)
+void portal_raise_event(int bit)
 {
-    /* The host reads and clears the word inside the interrupt window; a bit
-     * raised concurrently is at worst seen one window late. */
-    WRITE_ONCE(portal_interrupt, READ_ONCE(portal_interrupt) | bits);
+    set_bit(bit, &portal_events);
 }
 
 /*
@@ -28,7 +38,7 @@ static int portal_netdev_event(struct notifier_block *nb, unsigned long event, v
 
     if ((event == NETDEV_REGISTER || event == NETDEV_CHANGENAME) &&
         dev && net_eq(dev_net(dev), &init_net))
-        portal_raise_interrupt(PORTAL_INTERRUPT_NETDEV);
+        portal_raise_event(PORTAL_EVENT_NETDEV_BIT);
     return NOTIFY_DONE;
 }
 
@@ -84,10 +94,17 @@ static bool handle_post_memregion(portal_region *mem_region){
 }
 
 void check_portal_interrupt(void){
-    if (unlikely(portal_interrupt != 0)) {
-        // Clear the interrupt flag
-        igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, 0);
-    }
+    unsigned long events;
+
+    if (likely(READ_ONCE(portal_interrupt) == 0 && READ_ONCE(portal_events) == 0))
+        return;
+    /* Window handlers sleep (GFP_KERNEL, mutexes, kernfs). Postpone the window
+     * to a later call rather than open it from a probe handler running with
+     * interrupts off; the next syscall gets it. */
+    if (irqs_disabled() || in_interrupt())
+        return;
+    events = xchg(&portal_events, 0);
+    igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, events);
 }
 
 int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
