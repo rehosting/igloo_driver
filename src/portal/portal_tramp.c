@@ -8,6 +8,15 @@
 #include <linux/kallsyms.h>
 #include <linux/version.h>
 #include "portal_tramp.h"
+
+/*
+ * A trampoline is an empty function: the probe registered on it below is what
+ * reaches the host. The asm keeps it a few instructions long (kprobes must not
+ * land on a bare return or branch) and different from its neighbours.
+ */
+#define PORTAL_TRAMP_FN(n) \
+    void portal_tramp_fn_##n(void); \
+    void portal_tramp_fn_##n(void) { asm volatile("nop\n\tnop\n\tnop\n\tnop" : : "i"(0x##n)); }
 #include "portal_tramp_gen.h"
 
 /* We ALWAYS include kprobes as the universal fallback */
