@@ -87,6 +87,9 @@ int init_module(void) {
         return ret;
     }
 
+    /* Last: nothing after it can fail and leave it registered. */
+    igloo_portal_netdev_init();
+
     igloo_portal(IGLOO_INIT_MODULE, 0, 0);
     return 0;
 }
@@ -95,4 +98,6 @@ int init_module(void) {
 void cleanup_module(void) {
     // Unreachable, module is built in
     printk(KERN_ERR "TODO\n");
+    /* At least don't leave the netdev notifier pointing at freed text. */
+    igloo_portal_netdev_exit();
 }
