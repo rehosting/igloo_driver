@@ -204,14 +204,14 @@ void handle_op_sockfs_create_socket(portal_region *mem_region) {
     struct portal_sockfs_create_req *req = (void *)PORTAL_DATA(mem_region);
     struct portal_sockfs_entry *pe;
     struct socket *sock;
-    struct file *sfile; // ADD THIS
+    struct sock *sk;
+    struct file *sfile;
     int fd;
 
     pe = kzalloc(sizeof(*pe), GFP_KERNEL);
     if (!pe) goto fail;
 
     pe->hf_id = req->hf_id;
-    pe->python_release = req->ops.release;
 
     // 1. Start from a complete ops table of "not supported" stubs, then map
     //    the operations the Python model provides onto its FFI trampolines.
@@ -225,38 +225,56 @@ void handle_op_sockfs_create_socket(portal_region *mem_region) {
         pe->pops.sendmsg = req->ops.sendmsg;
     if (req->ops.recvmsg)
         pe->pops.recvmsg = req->ops.recvmsg;
-    
-    // 2. Allocate a true kernel socket object
+
+    // 2. Reserve the fd first: failing here needs no socket teardown.
+    fd = get_unused_fd_flags(O_RDWR);
+    if (unlikely(fd < 0)) {
+        kfree(pe);
+        goto fail;
+    }
+
+    // 3. Allocate a true kernel socket object
     sock = sock_alloc();
     if (!sock) {
+        put_unused_fd(fd);
         kfree(pe);
         goto fail;
     }
 
     sock->type = req->type;
-    sock->ops = &pe->pops; 
-    
+    sock->ops = &pe->pops;
+
     // Allocate the internal networking struct to hold our private data pointer
-    sock->sk = sk_alloc(&init_net, req->family, GFP_KERNEL, &igloo_dummy_proto, 1);
-    if (sock->sk) {
-        sock->sk->sk_user_data = pe; 
-    }
-
-    // 3. Map the socket object to a process file descriptor safely
-    fd = get_unused_fd_flags(O_RDWR);
-    if (unlikely(fd < 0)) {
+    sk = sk_alloc(&init_net, req->family, GFP_KERNEL, &igloo_dummy_proto, 1);
+    if (!sk) {
+        // sock->sk is NULL, so the release proxy does nothing with pe.
         sock_release(sock);
-        kfree(pe);
-        goto fail;
-    }
-
-    sfile = sock_alloc_file(sock, O_RDWR, NULL);
-    if (IS_ERR(sfile)) {
         put_unused_fd(fd);
         kfree(pe);
-        // Note: sock_alloc_file handles releasing the sock on error in most kernels
         goto fail;
     }
+    sock->sk = sk;
+    sk->sk_user_data = pe;
+    // From here on pe belongs to the socket: sock_release() calls
+    // igloo_sockfs_proxy_release(), which frees it. Do not kfree(pe) below.
+
+    // 4. Map the socket object to a file
+    sfile = sock_alloc_file(sock, O_RDWR, NULL);
+    if (IS_ERR(sfile)) {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)
+        // Before 4.16 sock_alloc_file() leaves the socket to the caller on
+        // failure (4.10 net/socket.c sock_map_fd() releases it itself).
+        sock_release(sock);
+#endif
+        // From 4.16 sock_alloc_file() has already called sock_release().
+        put_unused_fd(fd);
+        goto fail;
+    }
+
+    // The model's release is wired only once the socket can reach the
+    // guest, so the error paths above never call into the model for a socket
+    // the guest never saw.
+    pe->python_release = req->ops.release;
 
     fd_install(fd, sfile);
 
