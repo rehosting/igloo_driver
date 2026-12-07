@@ -8,6 +8,18 @@
 #include <linux/kallsyms.h>
 #include <linux/version.h>
 #include "portal_tramp.h"
+
+/*
+ * 32-bit ARM kernels built without kprobes (and so without ftrace/fprobe
+ * either, in practice) have nothing to attach to the NOP trampolines. There,
+ * each trampoline is instead a fixed-size stub that reports the hit itself:
+ * see the USE_DIRECT_TRAMPOLINES section below.
+ */
+#if defined(CONFIG_ARM) && !defined(CONFIG_KPROBES) && !defined(CONFIG_THUMB2_KERNEL)
+    #define USE_DIRECT_TRAMPOLINES
+#endif
+
+#ifndef USE_DIRECT_TRAMPOLINES
 #include "portal_tramp_gen.h"
 
 /* We ALWAYS include kprobes as the universal fallback */
@@ -32,6 +44,95 @@
     #define USE_FTRACE
     #include <linux/ftrace.h>
 #endif
+#endif /* !USE_DIRECT_TRAMPOLINES */
+
+#ifdef USE_DIRECT_TRAMPOLINES
+#include <linux/stringify.h>
+#include <asm/ptrace.h>
+
+#define MAX_TRAMPOLINES 4096
+#define PORTAL_TRAMPOLINE_COUNT MAX_TRAMPOLINES
+#define PORTAL_TRAMP_STUB_SIZE 12   /* mov + orr + b, see below */
+
+static atomic_t tramp_id_counter = ATOMIC_INIT(0);
+
+/* Called by the shared stub entry with a pt_regs frame of the call; the host
+ * (kffi) reads the arguments from it and writes the return value to ARM_r0,
+ * exactly as with the kprobe pre-handler. */
+void notrace portal_tramp_direct_hit(unsigned long id, struct pt_regs *regs);
+void notrace portal_tramp_direct_hit(unsigned long id, struct pt_regs *regs)
+{
+    igloo_portal(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)regs);
+}
+
+extern char portal_tramp_direct_base[];
+
+/*
+ * Stub i:   mov ip, #(i & 0xff00); orr ip, ip, #(i & 0xff); b common
+ * common:   build struct pt_regs (18 words) on the stack: r0-r12, the caller's
+ *           sp (where stack arguments start), lr, pc (= lr), cpsr, ORIG_r0;
+ *           call portal_tramp_direct_hit(ip, frame); return the r0/r1 the host
+ *           left in the frame (r1 for 64-bit returns such as llseek's).
+ * ip (r12) is the AAPCS intra-procedure scratch register, free to clobber
+ * between a call site and its callee. 72 bytes keeps the stack 8-byte aligned.
+ */
+asm(
+"	.pushsection .text, \"ax\", %progbits\n"
+"	.arm\n"
+"	.align	2\n"
+"portal_tramp_direct_common:\n"
+"	sub	sp, sp, #72\n"
+"	stmia	sp, {r0-r12}\n"
+"	add	r0, sp, #72\n"
+"	str	r0, [sp, #52]\n"
+"	str	lr, [sp, #56]\n"
+"	str	lr, [sp, #60]\n"
+"	mrs	r0, cpsr\n"
+"	str	r0, [sp, #64]\n"
+"	ldr	r0, [sp]\n"
+"	str	r0, [sp, #68]\n"
+"	mov	r0, ip\n"
+"	mov	r1, sp\n"
+"	bl	portal_tramp_direct_hit\n"
+"	ldr	r0, [sp]\n"
+"	ldr	r1, [sp, #4]\n"
+"	ldr	lr, [sp, #56]\n"
+"	add	sp, sp, #72\n"
+"	bx	lr\n"
+"	.align	2\n"
+"	.globl	portal_tramp_direct_base\n"
+"portal_tramp_direct_base:\n"
+"	.set	portal_tramp_i, 0\n"
+"	.rept	" __stringify(MAX_TRAMPOLINES) "\n"
+"	mov	ip, #(portal_tramp_i & 0xff00)\n"
+"	orr	ip, ip, #(portal_tramp_i & 0xff)\n"
+"	b	portal_tramp_direct_common\n"
+"	.set	portal_tramp_i, portal_tramp_i + 1\n"
+"	.endr\n"
+"	.popsection\n"
+);
+
+static inline void *get_portal_tramp_fn(int id)
+{
+    if (id < 0 || id >= PORTAL_TRAMPOLINE_COUNT)
+        return NULL;
+    return portal_tramp_direct_base + id * PORTAL_TRAMP_STUB_SIZE;
+}
+
+// Returns trampoline id on success, <0 on error. Nothing to register: the
+// stubs report their own hits.
+int portal_tramp_generate(void)
+{
+    int id = atomic_inc_return(&tramp_id_counter) - 1;
+
+    if (id >= PORTAL_TRAMPOLINE_COUNT) {
+        printk(KERN_EMERG "portal_tramp_generate: out of trampolines, id=%d\n", id);
+        return -ENOENT;
+    }
+    return id;
+}
+
+#else /* !USE_DIRECT_TRAMPOLINES */
 
 // API to get a trampoline function pointer by index
 static inline void *get_portal_tramp_fn(int id)
@@ -159,6 +260,8 @@ success:
     tramp_entries[id] = entry;
     return id;
 }
+
+#endif /* USE_DIRECT_TRAMPOLINES */
 
 void handle_op_tramp_generate(portal_region *mem_region)
 {

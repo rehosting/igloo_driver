@@ -22,7 +22,12 @@
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 14, 0)
 #include <linux/genhd.h>
 #endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 0, 0)
+/* Block nodes are blk-mq queues (struct blk_mq_queue_data, 4.0+). Older
+ * kernels get char nodes only; a block request fails cleanly. */
+#define IGLOO_DEVFS_BLOCK 1
 #include <linux/blk-mq.h>
+#endif
 
 #include "portal_devfs.h"
 #include "portal_mmap.h"
@@ -68,9 +73,11 @@ struct portal_devfs_entry {
     struct list_head list;
 
     // Block dev specific
+#ifdef IGLOO_DEVFS_BLOCK
     struct gendisk *gd;
     struct block_device_operations bdops;
     struct blk_mq_tag_set tag_set;
+#endif
     
     // MMAP / Release support
     struct mutex shm_lock;
@@ -317,7 +324,8 @@ static int igloo_devfs_proxy_mmap(struct file *file, struct vm_area_struct *vma)
     if (vma->vm_file) {
         fput(vma->vm_file);
     }
-    vma->vm_file = get_file(shm_file);
+    get_file(shm_file); /* returns void before 3.8 */
+    vma->vm_file = shm_file;
 
     if (shm_file->f_op && shm_file->f_op->mmap)
         ret = shm_file->f_op->mmap(shm_file, vma);
@@ -422,14 +430,18 @@ void igloo_convert_ops_to_fops(const struct igloo_dev_ops *ops, struct file_oper
 
     out->open = ops->open;
     out->read = ops->read;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0)
     out->read_iter = ops->read_iter;
+#endif
     // Default to the Python-modeled write. The char-device create path swaps in
     // igloo_devfs_proxy_write so a queued response wakes blocked pollers (issue
     // #77); the proxy resolves its entry via inode->i_cdev, so it must NOT be
     // installed here — anon/sock files reuse this converter and have no cdev
     // (i_cdev == NULL), which would make every write return -ENODEV.
     out->write = ops->write;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0)
     out->write_iter = ops->write_iter;
+#endif
     out->llseek = ops->lseek;
 
     // NEW: Route release through our writeback proxy
@@ -487,6 +499,7 @@ static char *get_dir_path_by_id(int id)
  * The Multi-Queue Request Handler
  * ------------------------------------------------------------------------- */
 
+#ifdef IGLOO_DEVFS_BLOCK
 // Ensure cross-kernel compatibility for block status returns
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 13, 0)
     typedef blk_status_t igloo_blk_status_t;
@@ -551,6 +564,8 @@ static void igloo_convert_ops_to_bdops(const struct igloo_dev_ops *ops, struct b
     out->compat_ioctl = (void*)ops->compat_ioctl;
 #endif
 }
+
+#endif /* IGLOO_DEVFS_BLOCK */
 
 /* * -------------------------------------------------------------------------
  * Initialization
@@ -752,6 +767,10 @@ void handle_op_devfs_create_device(portal_region *mem_region)
      * BLOCK DEVICE REGISTRATION
      * ===================================================================== */
     if (pe->is_block) {
+#ifndef IGLOO_DEVFS_BLOCK
+        printk(KERN_ERR "portal_devfs: block device %s needs blk-mq (4.0+)\n", req->name);
+        goto fail_alloc;
+#else
         int major = req->major;
         int minor = req->major >= 0 ? req->minor : 0;
         
@@ -833,7 +852,7 @@ void handle_op_devfs_create_device(portal_region *mem_region)
 #endif
         
         devt = MKDEV(major, minor);
-        
+#endif /* IGLOO_DEVFS_BLOCK */
     } else {
         bool enable_default_mmap = (req->size > 0 || req->support_mmap);
 

@@ -58,7 +58,9 @@ void handle_op_ffi_exec(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; 
 #ifndef KL_HAVE_FFI
 void handle_op_kallsyms_lookup(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 #endif
+#ifndef KL_HAVE_DEVFS
 void handle_op_tramp_generate(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
+#endif
 void handle_op_hyperfs_add_hyperfile(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 #ifndef KL_HAVE_NETDEVS
 void handle_op_register_netdev(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
@@ -73,8 +75,10 @@ void handle_op_procfs_create_file(portal_region *r){ r->header.op = HYPER_RESP_R
 void handle_op_procfs_create_or_lookup_dir(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 void handle_op_sysfs_create_file(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 void handle_op_sysfs_create_or_lookup_dir(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
+#ifndef KL_HAVE_DEVFS
 void handle_op_devfs_create_device(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 void handle_op_devfs_create_or_lookup_dir(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
+#endif
 void handle_op_sysctl_create_file(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 void handle_op_anonfs_create_file(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
 void handle_op_sockfs_create_socket(portal_region *r){ r->header.op = HYPER_RESP_READ_FAIL; }
@@ -102,6 +106,34 @@ int block_mounts_init(void){ return 0; }
 int igloo_open_init(void){ return 0; }
 int hyperfs_init(void){ return 0; }
 int exit_hc_init(void){ return 0; }
+
+#ifdef KL_HAVE_DEVFS
+// portal_devfs.c's default mmap fills its shmem backing file through the
+// node's read fop. The full build gets this from portal_procfs.c, which the
+// minimal profile doesn't compile, so carry the same helper here.
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+ssize_t igloo_fetch_mmap_page(struct file *file, void *buffer, loff_t offset, size_t size)
+{
+	loff_t pos = offset;
+	ssize_t ret;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	mm_segment_t old_fs;
+#endif
+
+	if (!file || !file->f_op || !file->f_op->read)
+		return -EINVAL;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	old_fs = get_fs();
+	set_fs(KERNEL_DS);
+#endif
+	ret = file->f_op->read(file, (char __user *)buffer, size, &pos);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	set_fs(old_fs);
+#endif
+	return ret;
+}
+#endif /* KL_HAVE_DEVFS */
 
 // Minimal task-lookup helpers (the real ones in portal_mem.c use the
 // unexported pid_task/find_pid_ns/init_pid_ns). On a hardened vendor kernel

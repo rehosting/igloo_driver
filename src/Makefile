@@ -71,6 +71,9 @@ endif
 ifeq ($(CONFIG_IGLOO_KL_NETDEVS),y)
   EXTRA_CFLAGS += -DKL_HAVE_NETDEVS=1
 endif
+ifeq ($(CONFIG_IGLOO_KL_DEVFS),y)
+  EXTRA_CFLAGS += -DKL_HAVE_DEVFS=1
+endif
 
 # Faithful builds have no drivers/igloobase in the vendor kernel tree, so the
 # base API headers (igloo.h, igloo_syscall_macros.h) that donor builds pick up
@@ -121,6 +124,11 @@ endif
 ifeq ($(CONFIG_IGLOO_KL_NETDEVS),y)
   igloo-objs += netdevs/igloonet.o portal/portal_net.o
 endif
+# devfs pseudofiles: the device nodes plus the trampolines their Python-modeled
+# fops call through (kffi.callback).
+ifeq ($(CONFIG_IGLOO_KL_DEVFS),y)
+  igloo-objs += portal/portal_devfs.o portal/portal_tramp.o
+endif
 
 else
 
@@ -154,7 +162,8 @@ ifeq ($(CONFIG_IGLOO_OSI_MINIMAL),y)
 # CONFIG_IGLOO_KL_FFI adds it back, portal_ffi.c, so skip the codegen they
 # don't need (it also needs python3; pre-generate the header where the build
 # has none).
-all: $(if $(filter y,$(CONFIG_IGLOO_KL_FFI)),$(PORTAL_FFI_GEN))
+all: $(if $(filter y,$(CONFIG_IGLOO_KL_FFI)),$(PORTAL_FFI_GEN)) \
+     $(if $(filter y,$(CONFIG_IGLOO_KL_DEVFS)),$(PORTAL_TRAMP_GEN))
 	$(MAKE) -C $(KDIR) M=$(PWD) ARCH=$(ARCH) EXTRA_CFLAGS="$(EXTRA_CFLAGS)" \
 		CROSS_COMPILE=$(CROSS_COMPILE) modules
 else
