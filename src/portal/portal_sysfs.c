@@ -51,6 +51,8 @@
 typedef struct kernfs_node *(*kernfs_find_and_get_ns_t)(struct kernfs_node *parent, const char *name, const void *ns);
 typedef void (*kernfs_put_t)(struct kernfs_node *kn);
 typedef void (*kernfs_remove_t)(struct kernfs_node *kn);
+typedef struct kernfs_node *(*kernfs_get_active_t)(struct kernfs_node *kn);
+typedef void (*kernfs_put_active_t)(struct kernfs_node *kn);
 
 /*
  * fs/sysfs/sysfs.h: sysfs_add_file_mode_ns(), the function behind
@@ -75,6 +77,8 @@ static struct kernfs_node **internal_sysfs_root_kn;
 static kernfs_find_and_get_ns_t internal_kernfs_find_and_get_ns;
 static kernfs_put_t internal_kernfs_put;
 static kernfs_remove_t internal_kernfs_remove;
+static kernfs_get_active_t internal_kernfs_get_active;
+static kernfs_put_active_t internal_kernfs_put_active;
 #ifdef PORTAL_HAVE_ADD_FILE_MODE_NS
 static sysfs_add_file_mode_ns_t internal_sysfs_add_file_mode_ns;
 #endif
@@ -97,9 +101,13 @@ static int resolve_sysfs_symbols(void)
     internal_sysfs_root_kn = (struct kernfs_node **)kallsyms_lookup_name("sysfs_root_kn");
     internal_kernfs_find_and_get_ns = (kernfs_find_and_get_ns_t)kallsyms_lookup_name("kernfs_find_and_get_ns");
     internal_kernfs_put = (kernfs_put_t)kallsyms_lookup_name("kernfs_put");
+    /* Global (non-static) in fs/kernfs/dir.c on every supported kernel. */
+    internal_kernfs_get_active = (kernfs_get_active_t)kallsyms_lookup_name("kernfs_get_active");
+    internal_kernfs_put_active = (kernfs_put_active_t)kallsyms_lookup_name("kernfs_put_active");
 
     if (!internal_sysfs_root_kn || !internal_kernfs_find_and_get_ns ||
-        !internal_kernfs_put) {
+        !internal_kernfs_put || !internal_kernfs_get_active ||
+        !internal_kernfs_put_active) {
         pr_err("portal_sysfs: failed to resolve kernfs symbols\n");
         return -ENOENT;
     }
@@ -165,20 +173,26 @@ struct portal_sysfs_create_req {
 /*
  * A tracked directory component.
  *
- * Refcounts: every entry holds exactly ONE reference on ->kobj, taken when the
- * entry is created and never dropped (there is no removal op; entries live as
- * long as the kernel). For a portal-created dir that is the kobject's initial
- * reference. For a borrowed kernel kobject it is a deliberate pin: if the
- * kernel later removes the object (ip link del), the pin keeps its memory
- * alive, so a stale id can never become a use-after-free; the entry is
- * detected as stale (->kobj->sd == NULL) and refused with -ENOENT. Lookups that
- * hit an existing entry (dedup by (parent_id, name)) never take another ref.
+ * Refcounts: every entry holds ONE kernfs reference on ->kn and ONE reference
+ * on ->kobj, both taken when the entry is created and never dropped (there is
+ * no removal op; entries live as long as the kernel). For a portal-created dir
+ * the kobject ref is its initial reference. For a borrowed kernel kobject it
+ * is a deliberate pin, so ->kobj stays valid memory after the kernel removes
+ * the object (ip link del).
+ *
+ * ->kn is the dir node itself (the kobject's own dir, or the group dir). It is
+ * what every later op works on, so nothing re-reads kobj->sd, which the kernel
+ * clears and puts when it removes the object. A removed node can no longer be
+ * made active (kernfs_get_active() fails), which is how an entry is detected
+ * as stale and refused with -ENOENT. Lookups that hit an existing entry (dedup
+ * by (parent_id, name)) never take another ref.
  */
 struct portal_sysfs_dir {
     int id;
     int parent_id;
     bool borrowed;          /* ->kobj belongs to the kernel */
     struct kobject *kobj;   /* the owning kobject (one ref held) */
+    struct kernfs_node *kn; /* the dir node (one kernfs ref held) */
     char *group;            /* non-NULL: attribute-group dir inside ->kobj */
     char *name;             /* requested component name, for dedup */
     struct list_head list;
@@ -222,23 +236,20 @@ static bool portal_sysfs_name_ok(const char *name)
            strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
 }
 
-/* The kernel removed this kobject from sysfs (kobject_del sets ->sd = NULL). */
-static bool portal_kobj_stale(struct kobject *kobj)
+/* The kernel removed (or is removing) this dir: it can't be made active. */
+static bool portal_kn_live(struct kernfs_node *kn)
 {
-    return !kobj || !kobj->state_in_sysfs || !kobj->sd;
+    if (!kn || !internal_kernfs_get_active(kn))
+        return false;
+    internal_kernfs_put_active(kn);
+    return true;
 }
 
-/* Take a reference on a kobject found through kernfs ->priv. The kernfs node
- * we hold keeps the dir alive but not the kobject, so prefer the
- * unless-zero form where it is exported (4.13+). */
-static struct kobject *portal_kobject_get_live(struct kobject *kobj)
+static bool portal_dir_stale(struct portal_sysfs_dir *dir)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 13, 0)
-    return kobject_get_unless_zero(kobj);
-#else
-    return kobject_get(kobj);
-#endif
+    return !portal_kn_live(dir->kn);
 }
+
 
 /*
  * The namespace tag children of @parent carry, from the parent's own ktype.
@@ -324,10 +335,9 @@ static int portal_create_dir_kobj(const char *name, struct kobject *parent,
  * reference the caller drops with internal_kernfs_put(). NULL if it is gone
  * (the kernel removed the borrowed kobject, or the group).
  *
- * Reading kobj->sd of a borrowed kobject races with the kernel removing it
- * (sysfs_remove_dir() clears ->sd under a lock we can't take); the window is
- * the same one every sysfs_create_file() on a borrowed kobject has, and it
- * needs the object to be deleted concurrently with a portal op.
+ * This used to read dir->kobj->sd and then kernfs_get() it, while
+ * sysfs_remove_dir() could clear and put ->sd in between. The entry now holds
+ * its own reference on the node, taken when it was tracked.
  */
 static struct kernfs_node *portal_dir_kn_get(struct portal_sysfs_dir *dir)
 {
@@ -339,14 +349,10 @@ static struct kernfs_node *portal_dir_kn_get(struct portal_sysfs_dir *dir)
             kernfs_get(kn);
         return kn;
     }
-    if (portal_kobj_stale(dir->kobj))
+    if (portal_dir_stale(dir))
         return NULL;
-    if (dir->group)
-        return internal_kernfs_find_and_get_ns(dir->kobj->sd, dir->group, NULL);
-    kn = READ_ONCE(dir->kobj->sd);
-    if (kn)
-        kernfs_get(kn);
-    return kn;
+    kernfs_get(dir->kn);
+    return dir->kn;
 }
 
 /*
@@ -435,6 +441,7 @@ static bool portal_kobj_is_ours(struct kobject *kobj)
 /* Result of resolving one path component. */
 struct portal_sysfs_lookup {
     struct kobject *kobj;      /* found: the owning kobject, referenced */
+    struct kernfs_node *kn;    /* found: the dir node (link target), referenced */
     bool group;                /* found: an attribute-group dir of ->kobj */
     bool parent_ns;            /* parent kernfs dir is namespaced */
     enum kobj_ns_type ns_type; /* ... and its ns type */
@@ -443,8 +450,9 @@ struct portal_sysfs_lookup {
 /*
  * The one lookup every path takes (dir lookup, the create guard, file
  * replace). Returns:
- *   0            found a dir; res->kobj holds a reference
- *   -ENOENT      no such child (res->parent_ns/ns_type say what kind of parent)
+ *   0            found a dir; res->kobj and res->kn hold references
+ *   -ENOENT      no such child, or it is being removed (res->parent_ns/ns_type
+ *                say what kind of parent)
  *   -ENOTDIR     the child is a file
  *   -EOPNOTSUPP  a dir without a kobject (kernfs mount point such as
  *                /sys/kernel/debug), a link to something other than a kobject
@@ -494,22 +502,38 @@ static int portal_sysfs_resolve_child(struct portal_sysfs_dir *pdir,
         ret = -ENOTDIR;
     } else if (kernfs_type(target) != KERNFS_DIR || !target->priv) {
         ret = -EOPNOTSUPP;
+    } else if (!internal_kernfs_get_active(target)) {
+        /* Being removed. The node ref we hold keeps target_kn and ->priv the
+         * pointer, but not the kobject behind it: don't touch it. */
+        ret = -ENOENT;
     } else {
-        /* In sysfs a dir's priv is a kobject: its own dir (kobj->sd == kn),
-         * or an attribute group's dir, whose priv is the OWNING kobject. */
+        /* Active: the kobject can't be freed until we put this (see
+         * portal_kn_kobj_get()). In sysfs a dir's priv is a kobject: its own
+         * dir (kobj->sd == kn), or an attribute group's dir, whose priv is
+         * the OWNING kobject. ->sd is NULL from the moment removal starts. */
+        struct kernfs_node *sd;
+
         kobj = (struct kobject *)target->priv;
+        sd = READ_ONCE(kobj->sd);
         ret = 0;
-        if (READ_ONCE(kobj->sd) == target)
+        if (!sd)
+            ret = -ENOENT;
+        else if (sd == target)
             res->group = false;
-        else if (target == kn && target->parent == READ_ONCE(kobj->sd))
+        else if (target == kn && target->parent == sd)
             res->group = true;
         else
             ret = -EOPNOTSUPP;
         if (!ret) {
-            res->kobj = portal_kobject_get_live(kobj);
-            if (!res->kobj)
+            if (kref_get_unless_zero(&kobj->kref)) {
+                res->kobj = kobj;
+                kernfs_get(target);
+                res->kn = target;
+            } else {
                 ret = -ENOENT;
+            }
         }
+        internal_kernfs_put_active(target);
     }
     internal_kernfs_put(kn);
 out_parent:
@@ -517,9 +541,10 @@ out_parent:
     return ret;
 }
 
-/* Tracks @kobj (whose reference passes to the entry) as dir @name. */
+/* Tracks @kobj and @kn (whose references pass to the entry) as dir @name. */
 static int portal_sysfs_track_dir(int parent_id, const char *name,
-                                  struct kobject *kobj, bool group, int *id)
+                                  struct kobject *kobj, struct kernfs_node *kn,
+                                  bool group, int *id)
 {
     struct portal_sysfs_dir *dir;
 
@@ -535,6 +560,7 @@ static int portal_sysfs_track_dir(int parent_id, const char *name,
             goto nomem;
     }
     dir->kobj = kobj;
+    dir->kn = kn;
     dir->borrowed = !portal_kobj_is_ours(kobj);
     dir->parent_id = parent_id;
     dir->id = atomic_inc_return(&sysfs_dir_id);
@@ -684,6 +710,7 @@ static int portal_sysfs_lookup_dir(struct portal_sysfs_create_req *req, int *id_
     struct portal_sysfs_dir *pdir = NULL, *dir;
     struct portal_sysfs_lookup res;
     struct kobject *new_kobj = NULL;
+    struct kernfs_node *kn_new;
     char *dir_name = req->path;
     int ret;
 
@@ -696,7 +723,7 @@ static int portal_sysfs_lookup_dir(struct portal_sysfs_create_req *req, int *id_
         pdir = find_sysfs_dir_by_id(req->parent_id);
         if (!pdir)
             return -ENOENT;
-        if (portal_kobj_stale(pdir->kobj)) {
+        if (portal_dir_stale(pdir)) {
             pr_info("portal_sysfs: parent of '%s' was removed by the kernel\n", dir_name);
             return -ENOENT;
         }
@@ -707,7 +734,7 @@ static int portal_sysfs_lookup_dir(struct portal_sysfs_create_req *req, int *id_
      * entries so a recreated interface is resolved afresh. */
     list_for_each_entry(dir, &sysfs_dir_list, list) {
         if (dir->parent_id == req->parent_id && strcmp(dir->name, dir_name) == 0 &&
-            !portal_kobj_stale(dir->kobj)) {
+            !portal_dir_stale(dir)) {
             *id_out = dir->id;
             return 0;
         }
@@ -720,11 +747,14 @@ static int portal_sysfs_lookup_dir(struct portal_sysfs_create_req *req, int *id_
         if (req->replace && !portal_kobj_is_ours(res.kobj)) {
             pr_info("portal_sysfs: not replacing kernel-owned dir '%s'\n", dir_name);
             kobject_put(res.kobj);
+            internal_kernfs_put(res.kn);
             return -EEXIST;
         }
-        ret = portal_sysfs_track_dir(req->parent_id, dir_name, res.kobj, res.group, id_out);
+        ret = portal_sysfs_track_dir(req->parent_id, dir_name, res.kobj, res.kn,
+                                     res.group, id_out);
         if (ret) {
             kobject_put(res.kobj);
+            internal_kernfs_put(res.kn);
             return ret;
         }
         if (!portal_kobj_is_ours(res.kobj))
@@ -762,9 +792,15 @@ static int portal_sysfs_lookup_dir(struct portal_sysfs_create_req *req, int *id_
         pr_warn("portal_sysfs: failed to create dir '%s' (err: %d)\n", dir_name, ret);
         return ret;
     }
-    ret = portal_sysfs_track_dir(req->parent_id, dir_name, new_kobj, false, id_out);
-    if (ret)
+    /* Our own kobject: nothing else clears its ->sd (an ancestor's removal
+     * deactivates the node but leaves our pointer), so this read is safe. */
+    kn_new = new_kobj->sd;
+    kernfs_get(kn_new);
+    ret = portal_sysfs_track_dir(req->parent_id, dir_name, new_kobj, kn_new, false, id_out);
+    if (ret) {
+        internal_kernfs_put(kn_new);
         kobject_put(new_kobj); /* last ref: removes the dir and frees it */
+    }
     return ret;
 }
 
