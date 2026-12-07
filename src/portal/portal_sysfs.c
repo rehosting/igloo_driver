@@ -52,15 +52,39 @@ typedef struct kernfs_node *(*kernfs_find_and_get_ns_t)(struct kernfs_node *pare
 typedef void (*kernfs_put_t)(struct kernfs_node *kn);
 typedef void (*kernfs_remove_t)(struct kernfs_node *kn);
 
+/*
+ * fs/sysfs/sysfs.h: sysfs_add_file_mode_ns(), the function behind
+ * sysfs_create_file() and sysfs_add_file_to_group(), but taking the parent
+ * kernfs node instead of re-reading kobj->sd (see portal_sysfs_add_file()).
+ * Its signature changed over time; only the two forms checked against the
+ * shipped kernels are used, and anything else falls back to the public API.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+#define PORTAL_HAVE_ADD_FILE_MODE_NS 1
+typedef int (*sysfs_add_file_mode_ns_t)(struct kernfs_node *parent,
+                                        const struct attribute *attr, umode_t amode,
+                                        kuid_t uid, kgid_t gid, const void *ns);
+#elif LINUX_VERSION_CODE < KERNEL_VERSION(4, 15, 0)
+#define PORTAL_HAVE_ADD_FILE_MODE_NS 1
+typedef int (*sysfs_add_file_mode_ns_t)(struct kernfs_node *parent,
+                                        const struct attribute *attr, bool is_bin,
+                                        umode_t amode, const void *ns);
+#endif
+
 static struct kernfs_node **internal_sysfs_root_kn;
 static kernfs_find_and_get_ns_t internal_kernfs_find_and_get_ns;
 static kernfs_put_t internal_kernfs_put;
 static kernfs_remove_t internal_kernfs_remove;
+#ifdef PORTAL_HAVE_ADD_FILE_MODE_NS
+static sysfs_add_file_mode_ns_t internal_sysfs_add_file_mode_ns;
+#endif
 
 /* sysfs_ops whose show/store call attr->show(obj, attr, buf) with a 3-arg,
  * kobj_attribute-compatible layout; resolved once. */
 static const struct sysfs_ops *portal_dev_sysfs_ops;
 static const struct sysfs_ops *portal_class_sysfs_ops;
+
+static bool portal_sysfs_have_add_file(void);
 
 static int resolve_sysfs_symbols(void)
 {
@@ -91,6 +115,15 @@ static int resolve_sysfs_symbols(void)
         pr_info("portal_sysfs: device/class sysfs_ops not resolved (dev=%p class=%p); "
                 "files under those kobjects will be refused\n",
                 portal_dev_sysfs_ops, portal_class_sysfs_ops);
+
+#ifdef PORTAL_HAVE_ADD_FILE_MODE_NS
+    internal_sysfs_add_file_mode_ns =
+        (sysfs_add_file_mode_ns_t)kallsyms_lookup_name("sysfs_add_file_mode_ns");
+#endif
+    if (!portal_sysfs_have_add_file())
+        pr_info("portal_sysfs: sysfs_add_file_mode_ns not available; files are added "
+                "through sysfs_create_file(), which races with the kernel removing "
+                "the parent kobject\n");
 
     /* Last, so the early return above means "all resolved". */
     internal_kernfs_remove = (kernfs_remove_t)kallsyms_lookup_name("kernfs_remove");
@@ -349,6 +382,51 @@ static bool portal_sysfs_ops_compatible(struct kobject *kobj)
            (portal_class_sysfs_ops && ops == portal_class_sysfs_ops);
 }
 
+static bool portal_sysfs_have_add_file(void)
+{
+#ifdef PORTAL_HAVE_ADD_FILE_MODE_NS
+    return internal_sysfs_add_file_mode_ns != NULL;
+#else
+    return false;
+#endif
+}
+
+/*
+ * Add @attr in @kn_dir, the dir node we already hold (the kobject's own dir
+ * or one of its attribute-group dirs).
+ *
+ * sysfs_create_file() and sysfs_add_file_to_group() take the kobject and read
+ * kobj->sd again. The kernel clears kobj->sd at the start of removing the
+ * object (sysfs_remove_dir(), before kernfs_remove()), so if `ip link del`
+ * runs between our checks and the create, 4.10 hits
+ * BUG_ON(!kobj->sd) in sysfs_create_file_ns() and both kernels NULL-deref in
+ * sysfs_add_file_to_group() (kernfs_find_and_get(NULL, group)). Adding to the
+ * node we hold has no such window: if the dir is being removed,
+ * kernfs_add_one() sees an inactive parent and returns -ENOENT, which the
+ * host treats as "parent gone". The caller keeps a reference on @kobj, which
+ * sysfs_add_file_mode_ns() reads through kn_dir->priv for its sysfs_ops.
+ *
+ * Ownership is root: portal files live in init_net objects, where
+ * kobject_get_ownership() (not exported) gives root too.
+ */
+static int portal_sysfs_add_file(struct kernfs_node *kn_dir, struct kobject *kobj,
+                                 const char *group, const struct attribute *attr)
+{
+#ifdef PORTAL_HAVE_ADD_FILE_MODE_NS
+    if (internal_sysfs_add_file_mode_ns) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+        return internal_sysfs_add_file_mode_ns(kn_dir, attr, attr->mode,
+                                               GLOBAL_ROOT_UID, GLOBAL_ROOT_GID, NULL);
+#else
+        return internal_sysfs_add_file_mode_ns(kn_dir, attr, false, attr->mode, NULL);
+#endif
+    }
+#endif
+    if (group)
+        return sysfs_add_file_to_group(kobj, attr, group);
+    return sysfs_create_file(kobj, attr);
+}
+
 static bool portal_kobj_is_ours(struct kobject *kobj)
 {
     return get_ktype(kobj) == &portal_dir_ktype;
@@ -560,10 +638,7 @@ static int portal_sysfs_create_file(struct portal_sysfs_create_req *req, int *id
     pe->kattr.show = req->ops.show;
     pe->kattr.store = req->ops.store;
 
-    if (pdir->group)
-        ret = sysfs_add_file_to_group(pdir->kobj, &pe->kattr.attr, pdir->group);
-    else
-        ret = sysfs_create_file(pdir->kobj, &pe->kattr.attr);
+    ret = portal_sysfs_add_file(kn_dir, pdir->kobj, pdir->group, &pe->kattr.attr);
     if (ret) {
         pr_warn("portal_sysfs: failed to create sysfs file '%s' (err: %d)\n", entry_name, ret);
         kfree(pe->name);
