@@ -164,6 +164,19 @@ static struct ctl_table *igloo_find_entry_in_dir(struct rb_root *root, const cha
     return NULL;
 }
 
+// The sysctl root is a fixed kernel object, so resolve it once. Before 6.2,
+// kallsyms_lookup_name() is a linear scan that expands every symbol name; on
+// some kernels under TCG that costs tens of milliseconds per call, and it used
+// to run on every sysctl create.
+static struct igloo_ctl_table_root *igloo_sysctl_table_root(void)
+{
+    static struct igloo_ctl_table_root *root;
+
+    if (!root)
+        root = (struct igloo_ctl_table_root *)kallsyms_lookup_name("sysctl_table_root");
+    return root;
+}
+
 // Main Sysctl Intercept Lookup
 static struct ctl_table *igloo_find_sysctl_leaf(const char *dir_path, const char *entry_name)
 {
@@ -185,7 +198,7 @@ static struct ctl_table *igloo_find_sysctl_leaf(const char *dir_path, const char
         return NULL;
 #endif
     } else {
-        sysctl_root = (struct igloo_ctl_table_root *)kallsyms_lookup_name("sysctl_table_root");
+        sysctl_root = igloo_sysctl_table_root();
         if (!sysctl_root) return NULL;
         curr_dir = &sysctl_root->default_set.dir;
     }
@@ -299,7 +312,7 @@ static bool __maybe_unused igloo_sysctl_dir_exists(const char *dir_path)
         return false;
 #endif
     } else {
-        sysctl_root = (struct igloo_ctl_table_root *)kallsyms_lookup_name("sysctl_table_root");
+        sysctl_root = igloo_sysctl_table_root();
         if (!sysctl_root) return false;
         curr_dir = &sysctl_root->default_set.dir;
     }
