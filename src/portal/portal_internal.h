@@ -97,6 +97,44 @@ static inline void portal_reply_errno(portal_region *mem_region, int err)
 }
 
 /*
+ * Version handshake for the errno contract above. A host that decodes errnos
+ * sets host_abi = PORTAL_PSEUDOFILE_ABI in each pseudofile request (Penguin
+ * finds the field through the driver's DWARF). A host that predates the
+ * contract does not know the field and leaves it 0; it would read -errno as a
+ * huge positive id, cache it as a dir id and send it back as a parent. For
+ * such a host every failure goes out as HYPER_RESP_WRITE_FAIL, which it has
+ * always treated as "failed", and the kernel log says once, loudly, that the
+ * pair is mismatched. The refusals themselves still happen: they keep the
+ * kernel safe whatever the host is.
+ */
+#define PORTAL_PSEUDOFILE_ABI 1
+
+static inline void portal_reply_pseudofile_error(portal_region *mem_region, int err,
+                                                 int host_abi)
+{
+    if (host_abi >= PORTAL_PSEUDOFILE_ABI) {
+        portal_reply_errno(mem_region, err);
+        return;
+    }
+    mem_region->header.size = 0;
+    mem_region->header.op = HYPER_RESP_WRITE_FAIL;
+}
+
+/* Call once per request: logs the mismatch the first time (per op family). */
+#define portal_check_host_abi(host_abi, family)                                  \
+    do {                                                                         \
+        static bool __portal_abi_warned;                                         \
+        if ((host_abi) < PORTAL_PSEUDOFILE_ABI && !__portal_abi_warned) {        \
+            __portal_abi_warned = true;                                          \
+            pr_err("igloo: %s: the host did not declare pseudofile ABI %d "      \
+                   "(host_abi=%d). Penguin is older than this igloo driver: "    \
+                   "refusals are reported as plain failures and nothing is "     \
+                   "deferred. Use the Penguin release that pins this driver.\n",\
+                   family, PORTAL_PSEUDOFILE_ABI, (int)(host_abi));             \
+        }                                                                        \
+    } while (0)
+
+/*
  * Bits in the portal interrupt word (portal.c). The host sets
  * PORTAL_INTERRUPT_PENDING when it has queued work; the kernel ORs in event
  * bits so the host can react to things it can't see itself. Any non-zero
