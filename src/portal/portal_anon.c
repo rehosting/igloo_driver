@@ -146,6 +146,19 @@ static int igloo_sockfs_proxy_release(struct socket *sock) {
     return ret;
 }
 
+/*
+ * Unknown ioctls must return -ENOIOCTLCMD, as inet and unix sockets do:
+ * sock_do_ioctl() hands only that errno on to dev_ioctl(), so interface
+ * ioctls (SIOCGIFFLAGS, SIOCGIFADDR, ...) work on any socket fd and other
+ * commands (TCGETS from isatty()) end in -ENOTTY. sock_no_ioctl() returns
+ * -EOPNOTSUPP, which stops that fallthrough.
+ */
+static int igloo_sockfs_ioctl(struct socket *sock, unsigned int cmd,
+                              unsigned long arg)
+{
+    return -ENOIOCTLCMD;
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
 /* sock_no_setsockopt/getsockopt were removed in 5.9 (the core now checks for
  * NULL), but give the ops table a real stub anyway so no slot is ever NULL. */
@@ -182,7 +195,7 @@ static void igloo_sockfs_default_ops(struct proto_ops *ops, int family)
     ops->accept     = sock_no_accept;
     ops->getname    = sock_no_getname;
     ops->poll       = igloo_sockfs_proxy_poll;
-    ops->ioctl      = sock_no_ioctl;
+    ops->ioctl      = igloo_sockfs_ioctl;
     ops->listen     = sock_no_listen;
     ops->shutdown   = sock_no_shutdown;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
