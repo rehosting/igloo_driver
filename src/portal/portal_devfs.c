@@ -857,6 +857,7 @@ void handle_op_devfs_create_device(portal_region *mem_region)
         pe->cdev.owner = THIS_MODULE;
 
         if (cdev_add(&pe->cdev, devt, 1)) {
+            // Not live: cdev_add() takes no reference on failure, so pe can go.
             // A shared-region minor belongs to a larger reserved block; only
             // standalone (static-major) registrations own their region.
             if (!dynamic_chrdev_region) unregister_chrdev_region(devt, 1);
@@ -877,7 +878,19 @@ void handle_op_devfs_create_device(portal_region *mem_region)
             spin_unlock(&devfs_entry_lock);
             cdev_del(&pe->cdev);
             if (!dynamic_chrdev_region) unregister_chrdev_region(devt, 1);
-            goto fail_alloc;
+            /*
+             * Don't free pe here. cdev_add() made pe->cdev live, so an
+             * open in the meantime holds a reference to the cdev's kobject
+             * and has file->f_op == &pe->fops, and cdev_del() only drops
+             * our reference: the cdev's release (cdev_purge()) can still
+             * run later, on pe. The cdev is embedded and its default ktype
+             * frees nothing, so nothing tells us when pe is unused; leak it.
+             * This path is rare (e.g. a name whose kobject form collides,
+             * "a/b" vs "a!b").
+             */
+            kfree(final_device_name);
+            mem_region->header.op = HYPER_RESP_WRITE_FAIL;
+            return;
         }
 
         // Arm the periodic poll heartbeat now the entry is fully live. Never
