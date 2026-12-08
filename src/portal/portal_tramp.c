@@ -176,7 +176,7 @@ static int notrace portal_tramp_fprobe_handler(struct fprobe *fp, unsigned long 
 {
     struct portal_tramp_entry *entry = container_of(fp, struct portal_tramp_entry, fp);
     if (regs) {
-        igloo_portal(IGLOO_HYP_TRAMP_HIT, entry->tramp_id, (unsigned long)regs);
+        igloo_portal_atomic(IGLOO_HYP_TRAMP_HIT, entry->tramp_id, (unsigned long)regs);
     }
     return 0;
 }
@@ -191,7 +191,7 @@ static void notrace portal_tramp_ftrace_handler(unsigned long ip, unsigned long 
 {
     struct portal_tramp_entry *entry = container_of(op, struct portal_tramp_entry, fops);
     if (regs) {
-        igloo_portal(IGLOO_HYP_TRAMP_HIT, entry->tramp_id, (unsigned long)regs);
+        igloo_portal_atomic(IGLOO_HYP_TRAMP_HIT, entry->tramp_id, (unsigned long)regs);
     }
 }
 #endif
@@ -202,7 +202,7 @@ static void notrace portal_tramp_ftrace_handler(unsigned long ip, unsigned long 
 static int portal_tramp_kprobe_handler(struct kprobe *p, struct pt_regs *regs)
 {
     struct portal_tramp_entry *entry = container_of(p, struct portal_tramp_entry, kp);
-    igloo_portal(IGLOO_HYP_TRAMP_HIT, entry->tramp_id, (unsigned long)regs);
+    igloo_portal_atomic(IGLOO_HYP_TRAMP_HIT, entry->tramp_id, (unsigned long)regs);
     return 0;
 }
 

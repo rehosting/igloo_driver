@@ -63,7 +63,7 @@ static void do_hyp_kprobe(bool is_enter, uint64_t id, struct pt_regs *regs) {
         .tgid = current->tgid,
     };
 
-    igloo_portal(is_enter ? IGLOO_HYP_KPROBE_ENTER : IGLOO_HYP_KPROBE_RETURN,
+    igloo_portal_atomic(is_enter ? IGLOO_HYP_KPROBE_ENTER : IGLOO_HYP_KPROBE_RETURN,
                  sequence, (unsigned long)&pe);
 }
 
