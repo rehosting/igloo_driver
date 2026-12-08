@@ -278,6 +278,16 @@ static inline bool value_matches_filter(long value, const struct value_filter *f
         case SYSCALLS_HC_FILTER_STR_ENDSWITH:
             if (!value || !str_filter_valid(filter) || !ustr || !ustr->buf) return false;
             return check_str_endswith(ustr, filter->pattern, filter->pattern_len);
+
+        case SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH:
+            /* Errs towards matching: a string that can't be read (or is
+             * shorter than the prefix) does not start with it. A hook uses
+             * this to send "everything else" to the host. So does a missing
+             * copy (allocation failure, or a hook registered after the
+             * prefetch walk of this syscall). */
+            if (!value || !str_filter_valid(filter)) return false;
+            if (!ustr || !ustr->buf) return true;
+            return !check_str_startswith(ustr, filter->pattern, filter->pattern_len);
             
         case SYSCALLS_HC_FILTER_STR_CONTAINS:
             if (!value || !str_filter_valid(filter) || !ustr || !ustr->buf) return false;

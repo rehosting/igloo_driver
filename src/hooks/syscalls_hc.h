@@ -35,6 +35,8 @@ enum value_filter_type {
     SYSCALLS_HC_FILTER_STR_CONTAINS,     /* String contains substring */
     SYSCALLS_HC_FILTER_STR_STARTSWITH,   /* String starts with prefix */
     SYSCALLS_HC_FILTER_STR_ENDSWITH,     /* String ends with suffix */
+    SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH, /* Non-NULL string that does not start with prefix
+                                            * (an unreadable string counts as "does not") */
 };
 
 /* Value filter structure for complex comparisons */
@@ -173,7 +175,8 @@ static inline bool str_filter_type(enum value_filter_type t)
     return t == SYSCALLS_HC_FILTER_STR_EXACT ||
            t == SYSCALLS_HC_FILTER_STR_STARTSWITH ||
            t == SYSCALLS_HC_FILTER_STR_ENDSWITH ||
-           t == SYSCALLS_HC_FILTER_STR_CONTAINS;
+           t == SYSCALLS_HC_FILTER_STR_CONTAINS ||
+           t == SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH;
 }
 
 static inline bool str_filter_valid(const struct value_filter *f)
@@ -190,7 +193,8 @@ static inline u32 str_filter_need(const struct value_filter *f)
 {
     switch (f->type) {
     case SYSCALLS_HC_FILTER_STR_EXACT:      return f->pattern_len + 1;
-    case SYSCALLS_HC_FILTER_STR_STARTSWITH: return f->pattern_len;
+    case SYSCALLS_HC_FILTER_STR_STARTSWITH:
+    case SYSCALLS_HC_FILTER_STR_NOT_STARTSWITH: return f->pattern_len;
     default:                                return MAX_SAFE_ALLOC;
     }
 }
