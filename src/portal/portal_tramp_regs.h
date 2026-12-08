@@ -18,6 +18,14 @@
  *                             the register pair of a 64-bit result (loff_t),
  *                             in the order the C ABI returns it.
  *
+ * What differs from the probe's view: the return address. The probe showed
+ * the caller's (x86_64 at [sp], arm lr, arm64 x30, mips ra, ppc link,
+ * riscv/loongarch ra); here those read 0, so PtRegsWrapper.get_retaddr() on a
+ * trampoline's regs gives 0. Nothing in Penguin reads it. Passing
+ * __builtin_return_address(0) down from each trampoline would restore it, but
+ * it is one more argument on all 8192: on x86_64 6.13 that grew the module's
+ * text and ORC tables by about 370 KB.
+ *
  * PORTAL_TRAMP_DIRECT is defined for the architectures handled here; any other
  * keeps the probe-based trampolines in portal_tramp.c.
  */
@@ -97,7 +105,7 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
     memset(stk, 0, PORTAL_TRAMP_STK_WORDS * sizeof(*stk));
 #if defined(CONFIG_X86_64)
     /* rdi rsi rdx rcx r8 r9; the host reads stack argument n at sp + 8 + 8n
-     * (sp points at the return address on entry). */
+     * (sp points at the return address on entry; stk[0] stays 0). */
     r->di = a[0];
     r->si = a[1];
     r->dx = a[2];
