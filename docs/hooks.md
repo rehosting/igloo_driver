@@ -36,7 +36,7 @@ The `value_filter` comparison types cover far more than equality:
 | Numeric | `EXACT`, `NOT_EQUAL`, `GREATER`, `GREATER_EQUAL`, `LESS`, `LESS_EQUAL`, `RANGE` |
 | Return status | `SUCCESS` (≥ 0), `ERROR` (< 0) |
 | Bitmask | `BITMASK_SET`, `BITMASK_CLEAR` |
-| String | `STR_EXACT`, `STR_CONTAINS`, `STR_STARTSWITH`, `STR_ENDSWITH` |
+| String | `STR_EXACT`, `STR_CONTAINS`, `STR_STARTSWITH`, `STR_ENDSWITH`, `STR_NOT_STARTSWITH` |
 
 String filters read the argument out of user space carefully — a stack fast-path
 for short strings, falling back to a bounded heap allocation up to `PATH_MAX`.
