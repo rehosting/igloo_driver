@@ -123,8 +123,13 @@ static bool handle_post_memregion(portal_region *mem_region){
 static int __igloo_portal(unsigned long num, unsigned long arg1,
                           unsigned long arg2, gfp_t gfp);
 
-static void __check_portal_interrupt(gfp_t gfp)
-{
+/*
+ * Run the host's queued work (probe and hook registrations, trampoline
+ * generation). Those ops call register_kprobe() and friends, which sleep, so
+ * this must only be called where sleeping is allowed: __igloo_portal() calls it
+ * only for calls that may sleep.
+ */
+void check_portal_interrupt(void){
     unsigned long events;
 
     if (likely(READ_ONCE(portal_interrupt) == 0 && READ_ONCE(portal_events) == 0))
@@ -135,11 +140,7 @@ static void __check_portal_interrupt(gfp_t gfp)
     if (irqs_disabled() || in_interrupt())
         return;
     events = xchg(&portal_events, 0);
-    __igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, events, gfp);
-}
-
-void check_portal_interrupt(void){
-    __check_portal_interrupt(GFP_KERNEL);
+    __igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, events, GFP_KERNEL);
 }
 
 /*
@@ -155,8 +156,13 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
     portal_region *region;
     igloo_pr_debug("IGLOO: igloo_portal entry num=%lu arg1=%lx arg2=%lx\n", num, arg1, arg2);
     
-    if (num != IGLOO_HYPER_PORTAL_INTERRUPT){
-        __check_portal_interrupt(gfp);
+    /*
+     * Atomic calls leave the queued work for the next sleepable call (every
+     * syscall hook entry and return checks), instead of running it from a
+     * probe handler.
+     */
+    if (num != IGLOO_HYPER_PORTAL_INTERRUPT && gfpflags_allow_blocking(gfp)){
+        check_portal_interrupt();
     }
 
     /*
