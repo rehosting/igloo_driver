@@ -397,21 +397,40 @@ static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
     return true;
 }
 
+/*
+ * A numeric return-value filter is a register compare, while the argument
+ * filters may need a copy of a guest string. True when the hook has a numeric
+ * return-value filter that this return value fails, so the hook can't match
+ * and its string filters need no copy. (A string return-value filter is left
+ * to the full match.)
+ */
+static inline bool retval_num_filter_rejects(const struct kernel_syscall_hook *hook, long retval)
+{
+    const struct value_filter *f = &hook->hook.retval_filter;
+
+    if (!f->enabled || str_filter_type(f->type))
+        return false;
+    if (f->type == SYSCALLS_HC_FILTER_EXACT)
+        return retval != f->value;
+    return !value_matches_filter(retval, f, NULL);
+}
+
 static inline bool hook_matches_syscall_return(struct kernel_syscall_hook *hook, const char *syscall_name,
                                  u32 syscall_name_hash, u16 syscall_name_len, int argc,
                                  const unsigned long args[], long retval,
                                  const struct igloo_user_strs *ustrs)
 {
-    struct value_filter *f;
+    struct value_filter *f = &hook->hook.retval_filter;
+
+    /* Numeric return-value filter first. Every filter is a pure predicate, so
+     * the order does not change which hooks match. */
+    if (retval_num_filter_rejects(hook, retval))
+        return false;
     if (!hook_matches_syscall(hook, syscall_name, syscall_name_hash, syscall_name_len, argc, args, ustrs)){
         return false;
     }
-    f = &hook->hook.retval_filter;
-    if (!f->enabled) {
+    if (!f->enabled || !str_filter_type(f->type)) {
         return true;
-    }
-    if (f->type == SYSCALLS_HC_FILTER_EXACT) {
-        return retval == f->value;
     }
     return value_matches_filter(retval, f, ustrs ? &ustrs->s[IGLOO_USTR_RETVAL_SLOT] : NULL);
 }
@@ -450,9 +469,15 @@ static inline void note_str_needs(const struct kernel_syscall_hook *hook, bool i
 }
 
 static inline bool hook_may_apply(const struct kernel_syscall_hook *hook, bool is_entry,
-                                  const char *normsc, u32 name_hash, u16 name_len)
+                                  const char *normsc, u32 name_hash, u16 name_len,
+                                  long retval)
 {
     if (!hook->hook.enabled || !(is_entry ? hook->hook.on_enter : hook->hook.on_return))
+        return false;
+    /* A return whose value the hook's numeric filter rejects needs no string
+     * copy: e.g. "stat returning -ENOENT for a /dev/ path" copies the path
+     * only on the failed stats, not on every stat. */
+    if (!is_entry && retval_num_filter_rejects(hook, retval))
         return false;
     if (hook->hook.on_all)
         return true;
@@ -491,12 +516,12 @@ static noinline struct igloo_user_strs *prefetch_user_strings(bool is_entry, con
 
     rcu_read_lock();
     hlist_for_each_entry_rcu(hook, &syscall_all_hooks, name_hlist) {
-        if (hook_may_apply(hook, is_entry, normsc, name_hash, name_len))
+        if (hook_may_apply(hook, is_entry, normsc, name_hash, name_len, retval))
             note_str_needs(hook, is_entry, argc, need);
     }
     if (normsc) {
         hash_for_each_possible_rcu(syscall_name_table, hook, name_hlist, name_hash) {
-            if (hook_may_apply(hook, is_entry, normsc, name_hash, name_len))
+            if (hook_may_apply(hook, is_entry, normsc, name_hash, name_len, retval))
                 note_str_needs(hook, is_entry, argc, need);
         }
     }
