@@ -29,6 +29,20 @@ static struct proto igloo_dummy_proto = {
     .obj_size   = sizeof(struct sock),
 };
 
+/*
+ * An anon file's f_op is pe->fops, but __fput() keeps using f_op after
+ * ->release returns: fops_put(file->f_op) reads f_op->owner to drop the module
+ * reference anon_inode_getfd() took. So before pe is freed, point the file at
+ * this static table, which has the same owner (igloo_convert_ops_to_fops()
+ * sets THIS_MODULE), and the module reference is dropped as before.
+ *
+ * Nothing else reads file->f_op here: ->release runs from __fput() after the
+ * last reference is gone. (replace_fops() is the same move, made at open.)
+ */
+static const struct file_operations igloo_anonfs_released_fops = {
+    .owner = THIS_MODULE,
+};
+
 static int igloo_anonfs_proxy_release(struct inode *inode, struct file *file) {
     struct portal_anonfs_entry *pe = file->private_data;
     int ret = 0;
@@ -37,6 +51,8 @@ static int igloo_anonfs_proxy_release(struct inode *inode, struct file *file) {
         if (pe->python_release) {
             ret = pe->python_release(inode, file);
         }
+        WARN_ON_ONCE(pe->fops.owner != igloo_anonfs_released_fops.owner);
+        file->f_op = &igloo_anonfs_released_fops;
         kfree(pe); 
     }
     return ret;
