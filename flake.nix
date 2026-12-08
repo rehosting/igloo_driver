@@ -39,8 +39,11 @@
     # learned in 4.16.)
     #
     # A module is only as good as the kernel it is paired with, so this pin
-    # moves with the kernels rather than lagging them.
-    linux-builder.url = "github:rehosting/linux_builder/v4.0.1";
+    # moves with the kernels rather than lagging them. Penguin checks the
+    # pairing: the store paths in kernels/BUILT_AGAINST.txt must be the
+    # kernels its own linux-builder pin resolves, so a Penguin repin of
+    # linux_builder needs a driver release built against the same tag.
+    linux-builder.url = "github:rehosting/linux_builder/v4.0.4";
 
     # Follow, do not re-pin. buildModule reads the toolchain out of the
     # kernel's passthru, so the compiler is already whatever built the kernel;
