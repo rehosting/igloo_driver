@@ -120,11 +120,19 @@
 
       # Individually addressable, so a single broken arch can be reached
       # without rebuilding the whole matrix to see one compiler error.
+      #
+      # kernels-<cell> is the release tree (see `kernels` below) holding just
+      # that cell. penguin takes it as its igloo-driver input
+      # (--override-input igloo-driver path:...), which is how the guest
+      # tests in .github/workflows/guest-tests.yml put this tree's module into
+      # a penguin image without building the other 18 cells.
       perCell = lib.listToAttrs (lib.concatMap
         (c: [
           (lib.nameValuePair "igloo-${cellName c}" c.module)
           (lib.nameValuePair "isf-${cellName c}" c.isf)
           (lib.nameValuePair "ko-${cellName c}" c.ko)
+          (lib.nameValuePair "kernels-${cellName c}"
+            (releaseLib.tree { linuxBuilder = linux-builder; cells = [ c ]; }))
         ])
         cells);
 
