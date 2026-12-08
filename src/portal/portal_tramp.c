@@ -48,6 +48,26 @@ portal_tramp_hit(int id, PORTAL_TRAMP_PARAMS)
     return portal_tramp_regs_ret(&regs);
 }
 
+/*
+ * Callers reach a trampoline through whatever pointer type the slot has --
+ * file_operations, sysctl proc_handler, MTD ops, kffi -- mostly with fewer
+ * than eight parameters. Calling an eight-parameter function through a
+ * narrower pointer is undefined in C, and is safe here only because:
+ *
+ *   - every ABI involved is caller-cleans, so the callee never pops or
+ *     resizes the caller's argument area; and
+ *   - a trampoline only reads its incoming stack-argument slots (x86_64 a6,
+ *     a7; arm a4-a7; mips o32 a4-a7), never writes them. When the caller
+ *     passed fewer arguments those slots are the caller's own frame (its
+ *     locals, its saved return address, o32's home area), which a read
+ *     leaves intact.
+ *
+ * GCC may legally reuse incoming argument slots as spill space, which would
+ * break the second point. The bodies stay a single call with the arguments
+ * passed straight through so that it has no reason to; check the
+ * disassembly of portal_tramp_fn_* for stores into the caller's frame when
+ * changing them or the compiler flags.
+ */
 #define PORTAL_TRAMP_FN(n) \
     portal_tramp_ret_t notrace portal_tramp_fn_##n(PORTAL_TRAMP_PARAMS); \
     portal_tramp_ret_t notrace portal_tramp_fn_##n(PORTAL_TRAMP_PARAMS) \
