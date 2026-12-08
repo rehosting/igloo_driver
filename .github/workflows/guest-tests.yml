@@ -1,0 +1,211 @@
+# Boot this tree's igloo.ko in penguin and run penguin's guest test suite
+# (tests/integration/test_target, the suite penguin's own `run_tests` job runs)
+# against it.
+#
+# nix.yml only proves the module builds. The guest suite is the only thing that
+# loads it and drives it the way penguin does, and until now it ran only in
+# penguin, against whichever driver release penguin pins. So a driver change
+# reached a guest for the first time after it had been released and pinned.
+#
+# Per cell:
+#   1. build this tree's release tree for that one cell (`kernels-<cell>`);
+#   2. fill in every other cell from the igloo_driver release the penguin ref
+#      pins (.github/scripts/fill-kernels-tree.sh), since penguin requires a
+#      module for every kernel it stages. This tree must lock the same
+#      linux_builder as that release was built against, or the step fails;
+#   3. build penguin's image with the filled tree as the igloo-driver input
+#      (`--override-input igloo-driver path:<tree>`). Everything else in the
+#      image is whatever the chosen penguin ref locks;
+#   4. run test_target: the full suite, then, on the 6.13 cells, the 2-vCPU
+#      string-filter churn (syscall_strfilter_smp.yaml), which cannot be part
+#      of the full suite.
+#
+# Reading a failure: the job log ends with the verifier's failed cases and
+# test.py's kernel console scan. The job summary has one table per run listing
+# every kernel crash or warning on the console, with the test that was running.
+# The `guest-<cell>` artifact has console.log, verifier.xml and the scan
+# reports of every run. A splat in "boot" happened before the first test, i.e.
+# while igloo.ko loaded or penguin set the guest up.
+#
+# The penguin ref is `main` unless set: per run with workflow_dispatch's
+# `penguin_ref`, or for every run with the repository variable
+# PENGUIN_TEST_REF (for example to test against a penguin branch that a driver
+# change needs).
+name: guest tests
+
+on:
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      penguin_ref:
+        description: "penguin branch, tag or commit whose test_target suite to run"
+        type: string
+        default: main
+
+concurrency:
+  group: guest-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  checks: write
+
+# See nix.yml: the Arc pods run as a uid with no passwd entry, and nix needs
+# these four to run there at all.
+env:
+  USER: runner
+  LOGNAME: runner
+  TMPDIR: /home/runner/_work/_temp
+  XDG_CACHE_HOME: /home/runner/_work/.cache
+  PENGUIN_REF: ${{ inputs.penguin_ref || vars.PENGUIN_TEST_REF || 'main' }}
+
+jobs:
+  test_target:
+    name: test_target ${{ matrix.arch }} ${{ matrix.kernel }}
+    # Self-hosted: penguin's run_tests job runs here too. Each node keeps a
+    # warm nix store and a shared Docker daemon, so the penguin closure and
+    # image layers are mostly already present; a GitHub-hosted runner would
+    # fetch several GB per job into ~14 GB of free disk.
+    runs-on: rehosting-arc
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # cell = linux_builder's <version>-<target>; arch = penguin's name
+          # smp_churn: run syscall_strfilter_smp.yaml too. Only where
+          # penguin's own CI runs it. Under TCG the armel 4.10 guest falls
+          # short of the fixture's 40 flips (37 in a local run).
+          - { arch: armel, kernel: "4.10", cell: "4.10-armel", smp_churn: false }
+          - { arch: x86_64, kernel: "6.13", cell: "6.13-x86_64", smp_churn: true }
+          - { arch: aarch64, kernel: "6.13", cell: "6.13-arm64", smp_churn: true }
+    env:
+      CELL: ${{ matrix.cell }}
+      ARCH: ${{ matrix.arch }}
+      KERNEL: ${{ matrix.kernel }}
+      IMAGE: igloo-driver-guest-tests:${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cell }}
+      # test.py's default container name is a fixed "test_target", which two
+      # jobs on one node's shared Docker daemon would both claim.
+      CONTAINER: igloo-driver-guest-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cell }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: driver
+
+      - uses: actions/checkout@v4
+        with:
+          repository: rehosting/penguin
+          ref: ${{ env.PENGUIN_REF }}
+          path: penguin
+
+      - name: Prepare runner directories
+        run: mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
+
+      - name: Set up Nix
+        uses: rehosting/ci/actions/nix-setup@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          cache-backend: cachix
+          cachix-name: rehosting-tools
+          cachix-auth-token: ${{ secrets.CACHIX_REHOSTING }}
+          # penguin's flake.lock needs this Nix; install-nix-action's default
+          # computes different tarball narHashes (see penguin's build.yaml).
+          install-url: https://releases.nixos.org/nix/nix-2.31.2/install
+          enable-kvm: false
+          extra-nix-config: |
+            max-jobs = 8
+            cores = 8
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test runner dependencies
+        run: python3 -m pip install click pyyaml
+
+      - name: Build igloo.ko for ${{ matrix.cell }}
+        run: |
+          set -euo pipefail
+          # The cell name contains a '.', so the attribute must be quoted.
+          nix build --print-out-paths --out-link result-driver \
+            "./driver#packages.x86_64-linux.\"kernels-$CELL\""
+          find -L result-driver -type f | sort
+          cat result-driver/BUILT_AGAINST.txt
+
+      # penguin needs a module for every kernel it stages, each built against
+      # exactly that kernel (its nix/check-built-against.nix). The other cells
+      # come from the driver release the penguin ref pins, unchanged. This also
+      # fails, saying why, if this tree locks a different linux_builder from the
+      # one that release was built against: the module would not match the
+      # kernel the guest boots.
+      - name: Fill the other cells from penguin's pinned driver release
+        run: |
+          set -euo pipefail
+          rm -rf driver-filled
+          driver/.github/scripts/fill-kernels-tree.sh \
+            penguin/flake.lock result-driver driver-filled
+
+      - name: Build penguin ${{ env.PENGUIN_REF }} with this driver
+        run: |
+          set -euo pipefail
+          nix build --print-out-paths --out-link result-image \
+            ./penguin#dockerImageStreamHashed \
+            --override-input igloo-driver "path:$PWD/driver-filled"
+          loaded=$(./result-image | docker load | sed -n 's/^Loaded image: //p' | tail -n1)
+          test -n "$loaded"
+          # A tag of our own: the hash tag may be shared with other jobs on
+          # this node's Docker daemon, so only this one is removed afterwards.
+          docker tag "$loaded" "$IMAGE"
+          echo "penguin $(git -C penguin rev-parse HEAD) as $IMAGE"
+
+      - name: Full suite
+        working-directory: penguin
+        run: |
+          timeout 40m python3 tests/integration/test_target/test.py \
+            --arch "$ARCH" --kernel "$KERNEL" --image "$IMAGE" --name "$CONTAINER"
+
+      - name: 2-vCPU string-filter churn
+        if: ${{ !cancelled() && matrix.smp_churn }}
+        working-directory: penguin
+        run: |
+          if [ ! -f tests/integration/test_target/patches/tests/syscall_strfilter_smp.yaml ]; then
+            echo "::notice::penguin $PENGUIN_REF has no syscall_strfilter_smp.yaml; skipped"
+            exit 0
+          fi
+          timeout 20m python3 tests/integration/test_target/test.py \
+            --arch "$ARCH" --kernel "$KERNEL" --image "$IMAGE" --name "$CONTAINER" -t syscall_strfilter_smp.yaml
+
+      - name: Test report
+        uses: dorny/test-reporter@v2.1.1
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        with:
+          name: guest-${{ matrix.cell }}
+          # The reporter runs `git ls-files` in its working directory, and the
+          # workspace root is not a repository (both checkouts are below it).
+          working-directory: penguin
+          path: tests/integration/test_target/results/[0-9]*/verifier.xml,tests/integration/test_target/results/[0-9]*/console_scan.xml
+          reporter: java-junit
+          fail-on-empty: false
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: guest-${{ matrix.cell }}
+          if-no-files-found: ignore
+          path: |
+            penguin/tests/integration/test_target/results/[0-9]*/console.log
+            penguin/tests/integration/test_target/results/[0-9]*/verifier.xml
+            penguin/tests/integration/test_target/results/[0-9]*/console_scan.*
+            penguin/tests/integration/test_target/results/[0-9]*/*.txt
+            penguin/tests/integration/test_target/results/[0-9]*/shared/tests/
+
+      - name: Remove the image tag
+        if: ${{ always() }}
+        run: docker rmi "$IMAGE" >/dev/null 2>&1 || true
