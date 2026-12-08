@@ -9,7 +9,8 @@
  * builds the same view itself:
  *
  *   portal_tramp_fill_regs()  argument registers, a copy of the stack
- *                             arguments at the offsets the host reads, pc,
+ *                             arguments at the offsets the host reads
+ *                             (zeros past the eighth word), pc,
  *                             and the mode bits the host checks (x86_64 cs,
  *                             arm64 pstate) to tell kernel from compat calls;
  *   portal_tramp_regs_ret()   the value the caller would have seen in its
@@ -36,12 +37,50 @@
 #ifdef PORTAL_TRAMP_DIRECT
 
 /*
- * Word arguments a direct trampoline passes on. Eight covers every callback
- * Penguin builds: on 32-bit the widest is an MTD read/write (7 words with the
- * loff_t pair and its alignment pad); kffi's own test uses 8. The host would
- * read anything past the eighth word from beyond the copied stack.
+ * Word arguments a direct trampoline passes on: eight. On a 32-bit kernel a
+ * 64-bit argument (loff_t) takes two words, and on arm and mips o32 a pad
+ * word in front of it when it would start at an odd word. Eight covers every
+ * callback Penguin builds: on 32-bit the widest are an MTD read/write and
+ * devfs fsync (7 words with the loff_t pairs and pad); kffi's own test uses 8.
+ *
+ * A callback wider than eight words gets its arguments past the eighth
+ * silently wrong: the trampoline never receives them, so the host reads
+ * zeros from the window below instead. Penguin's kffi.callback refuses such
+ * a signature; do not raise this without changing PORTAL_TRAMP_PARAMS and
+ * every fill below.
  */
 #define PORTAL_TRAMP_NARGS 8
+
+/*
+ * The stack copy r->sp points at. PORTAL_TRAMP_STK_ARG8 is the word at which
+ * the host reads argument word 8 (the first one a trampoline does not have):
+ *
+ *   x86_64        sp + 8 + 8 * (n - 6)    -> word 3
+ *   arm           sp + 4 * (n - 4)        -> word 4
+ *   mips o32      sp + 16 + 4 * (n - 4)   -> word 8
+ *   ppc32         sp + 8 + 4 * (n - 8)    -> word 2
+ *   ppc64 ELFv2   sp + 96 + 8 * (n - 8)   -> word 12
+ *   arm64, mips n64, riscv64, loongarch64: sp + 8 * (n - 8) -> word 0
+ *
+ * The copy holds PORTAL_TRAMP_STK_ZERO more words after that, all zero, so a
+ * read of words 8..15 gives 0 rather than stale stack or a neighbouring local.
+ * Further out the host reads whatever follows in portal_tramp_hit()'s frame.
+ */
+#if defined(CONFIG_X86_64)
+#define PORTAL_TRAMP_STK_ARG8 3
+#elif defined(CONFIG_ARM)
+#define PORTAL_TRAMP_STK_ARG8 4
+#elif defined(CONFIG_MIPS) && BITS_PER_LONG == 32
+#define PORTAL_TRAMP_STK_ARG8 8
+#elif defined(CONFIG_PPC) && BITS_PER_LONG == 32
+#define PORTAL_TRAMP_STK_ARG8 2
+#elif defined(CONFIG_PPC)
+#define PORTAL_TRAMP_STK_ARG8 12
+#else
+#define PORTAL_TRAMP_STK_ARG8 0
+#endif
+#define PORTAL_TRAMP_STK_ZERO 8
+#define PORTAL_TRAMP_STK_WORDS (PORTAL_TRAMP_STK_ARG8 + PORTAL_TRAMP_STK_ZERO)
 
 /* A 64-bit result on a 32-bit kernel comes back in a register pair. */
 #if BITS_PER_LONG == 32
@@ -55,6 +94,7 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
                        const unsigned long *a, unsigned long pc)
 {
     memset(r, 0, sizeof(*r));
+    memset(stk, 0, PORTAL_TRAMP_STK_WORDS * sizeof(*stk));
 #if defined(CONFIG_X86_64)
     /* rdi rsi rdx rcx r8 r9; the host reads stack argument n at sp + 8 + 8n
      * (sp points at the return address on entry). */
@@ -64,7 +104,6 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
     r->cx = a[3];
     r->r8 = a[4];
     r->r9 = a[5];
-    stk[0] = 0;
     stk[1] = a[6];
     stk[2] = a[7];
     r->sp = (unsigned long)stk;
@@ -138,9 +177,6 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
     r->csr_era = pc;
 #endif
 }
-
-/* Words of stack copy portal_tramp_fill_regs() may write. */
-#define PORTAL_TRAMP_STK_WORDS PORTAL_TRAMP_NARGS
 
 static __always_inline portal_tramp_ret_t
 portal_tramp_regs_ret(const struct pt_regs *r)
