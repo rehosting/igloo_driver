@@ -85,6 +85,9 @@ static bool handle_post_memregion(portal_region *mem_region){
     igloo_pr_debug( "igloo: Handling operation: %d\n", op);
     if (handler) {
         handler(mem_region);
+        /* WRITE_LAST is the host's last op: no reply, end the loop. */
+        if (op == HYPER_OP_WRITE_LAST)
+            return false;
     } else {
         igloo_pr_debug( "igloo: No handler for operation: %d\n", op);
         mem_region->header.op = HYPER_RESP_WRITE_FAIL;
