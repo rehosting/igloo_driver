@@ -30,7 +30,8 @@ static struct kprobe exit_kp;
 static bool exit_kp_registered;   /* portal ops are serialized, so a plain bool */
 
 static void do_exit_hyp(struct exit_event *event) {
-    igloo_portal(IGLOO_HYP_PROC_EXIT, (unsigned long)event, 0);
+    /* kprobe pre-handler: may not sleep */
+    igloo_portal_atomic(IGLOO_HYP_PROC_EXIT, (unsigned long)event, 0);
 }
 
 static int exit_pre_handler(struct kprobe *p, struct pt_regs *regs) {

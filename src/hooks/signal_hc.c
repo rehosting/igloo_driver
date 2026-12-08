@@ -25,7 +25,8 @@ struct signal_probe_data {
 static struct kretprobe signal_rp;
 
 static void do_signal_hyp(struct signal_event *event) {
-    igloo_portal(IGLOO_HYP_SIGNAL_DELIVER, (unsigned long)event, 0);
+    /* kretprobe handler on dequeue_signal(): siglock held, irqs off */
+    igloo_portal_atomic(IGLOO_HYP_SIGNAL_DELIVER, (unsigned long)event, 0);
 }
 
 static bool hook_matches_signal(struct kernel_signal_hook *hook, int sig, struct task_struct *t) {

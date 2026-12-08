@@ -96,7 +96,11 @@ static bool handle_post_memregion(portal_region *mem_region){
     return true;
 }
 
-void check_portal_interrupt(void){
+static int __igloo_portal(unsigned long num, unsigned long arg1,
+                          unsigned long arg2, gfp_t gfp);
+
+static void __check_portal_interrupt(gfp_t gfp)
+{
     unsigned long events;
 
     if (likely(READ_ONCE(portal_interrupt) == 0 && READ_ONCE(portal_events) == 0))
@@ -107,20 +111,31 @@ void check_portal_interrupt(void){
     if (irqs_disabled() || in_interrupt())
         return;
     events = xchg(&portal_events, 0);
-    igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, events);
+    __igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, events, gfp);
 }
 
-int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
+void check_portal_interrupt(void){
+    __check_portal_interrupt(GFP_KERNEL);
+}
+
+/*
+ * gfp is for the region page. Callers in kprobe, kretprobe, ftrace and fprobe
+ * handlers run with preemption (and on some arches interrupts) disabled, so
+ * they come in through igloo_portal_atomic() and the page is GFP_ATOMIC.
+ * Everyone else (syscall hooks, uprobes, module init) may sleep.
+ */
+static int __igloo_portal(unsigned long num, unsigned long arg1,
+                          unsigned long arg2, gfp_t gfp)
 {
     unsigned long ret, page;
     portal_region *region;
     igloo_pr_debug("IGLOO: igloo_portal entry num=%lu arg1=%lx arg2=%lx\n", num, arg1, arg2);
     
     if (num != IGLOO_HYPER_PORTAL_INTERRUPT){
-        check_portal_interrupt();
+        __check_portal_interrupt(gfp);
     }
 
-    page = __get_free_page(GFP_KERNEL);
+    page = __get_free_page(gfp);
     region = (portal_region *)page;
 
     // Debug: log allocation
@@ -151,6 +166,16 @@ int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
     free_page(page);
 
     return ret;
+}
+
+int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
+{
+    return __igloo_portal(num, arg1, arg2, GFP_KERNEL);
+}
+
+int igloo_portal_atomic(unsigned long num, unsigned long arg1, unsigned long arg2)
+{
+    return __igloo_portal(num, arg1, arg2, GFP_ATOMIC);
 }
 
 
