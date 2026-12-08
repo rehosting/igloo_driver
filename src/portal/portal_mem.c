@@ -239,6 +239,18 @@ void handle_op_write(portal_region *mem_region)
     }
 }
 
+/*
+ * HYPER_OP_WRITE_LAST: the host's final op for this portal call. Do the same
+ * write as HYPER_OP_WRITE (copy_to_user for a user address, so the guest's
+ * fault handling applies: copy-on-write, zero page, read-only mappings,
+ * dirty tracking), then end the portal loop without another hypercall
+ * (igloo_portal checks the op). The result is not reported to the host.
+ */
+void handle_op_write_last(portal_region *mem_region)
+{
+    handle_op_write(mem_region);
+}
+
 void handle_op_read_str(portal_region *mem_region)
 {
     unsigned long addr = (mem_region->header.addr);
