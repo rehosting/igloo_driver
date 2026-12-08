@@ -818,7 +818,17 @@ void handle_op_devfs_create_device(portal_region *mem_region)
         if (ret) {
             put_disk(pe->gd);
             unregister_blkdev(major, final_device_name);
-            goto fail_alloc;
+            /*
+             * Don't free pe here. The disk's queue points at pe->tag_set,
+             * and disk_release() calls blk_mq_exit_queue() on it (the disk
+             * was never added). put_disk() only drops our reference, so the
+             * release can run after we return (it always does with
+             * CONFIG_DEBUG_KOBJECT_RELEASE). Leak pe and the tag set. This
+             * path is rare (e.g. a disk name that already exists).
+             */
+            kfree(final_device_name);
+            mem_region->header.op = HYPER_RESP_WRITE_FAIL;
+            return;
         }
 #else
         add_disk(pe->gd);
