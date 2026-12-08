@@ -3,6 +3,7 @@
 #include "portal_internal.h"
 #include <linux/wait.h>
 #include <linux/sched.h>
+#include <linux/moduleparam.h>
 #include "portal_op_list.h"
 #include <linux/netdevice.h>
 #include <net/net_namespace.h>
@@ -45,6 +46,29 @@ static int portal_netdev_event(struct notifier_block *nb, unsigned long event, v
 static struct notifier_block portal_netdev_nb = {
     .notifier_call = portal_netdev_event,
 };
+
+/*
+ * Portal calls that never reached the host because the region page could not
+ * be allocated. The host gets no hypercall for these, so this counter (and the
+ * ratelimited warning) is the only record. Read it from
+ * /sys/module/igloo/parameters/portal_dropped.
+ */
+static atomic_long_t portal_dropped = ATOMIC_LONG_INIT(0);
+
+static int portal_dropped_get(char *buffer, const struct kernel_param *kp)
+{
+    unsigned long v = atomic_long_read(&portal_dropped);
+    struct kernel_param p = *kp;
+
+    p.arg = &v;
+    return param_get_ulong(buffer, &p);
+}
+
+static const struct kernel_param_ops portal_dropped_ops = {
+    .get = portal_dropped_get,
+};
+module_param_cb(portal_dropped, &portal_dropped_ops, NULL, 0444);
+MODULE_PARM_DESC(portal_dropped, "portal calls dropped because the region page could not be allocated");
 
 // Operation handler table
 static const portal_op_handler op_handlers[] = {
@@ -135,7 +159,11 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
         __check_portal_interrupt(gfp);
     }
 
-    page = __get_free_page(gfp);
+    /*
+     * __GFP_NOWARN: a failed atomic allocation would otherwise dump a stack
+     * from inside a probe handler. The counter and warning below replace it.
+     */
+    page = __get_free_page(gfp | __GFP_NOWARN);
     region = (portal_region *)page;
 
     // Debug: log allocation
@@ -143,7 +171,10 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
 
     // Check if memory allocation failed
     if (!region) {
-        pr_err("igloo: Failed to allocate memory for portal region\n");
+        long n = atomic_long_inc_return(&portal_dropped);
+
+        pr_err_ratelimited("igloo: portal call %lu dropped: no memory for the region page (%ld dropped so far)\n",
+                           num, n);
         return -ENOMEM;
     }
     // Zero only the region_header
