@@ -25,7 +25,8 @@
  * argument registers. portal_tramp_hit builds the pt_regs the host expects
  * (portal_tramp_regs.h) and makes the hypercall. Nothing is registered per
  * trampoline, so handing one out costs no kprobe and needs no CONFIG_KPROBES,
- * and a call runs in its caller's context instead of a probe handler's.
+ * and a call runs in its caller's context instead of a probe handler's (so it
+ * picks the portal path that context allows).
  *
  * All the C is shared: a trampoline costs PORTAL_TRAMP_STUB_SIZE bytes of
  * text and no unwind entry, patch site or (unless PORTAL_TRAMP_NAMED) symbol.
@@ -55,7 +56,16 @@ portal_tramp_hit(unsigned long token, const unsigned long *regargs,
                   entry_sp[PORTAL_TRAMP_STKOFF + i - PORTAL_TRAMP_NREG];
 
     portal_tramp_fill_regs(&regs, stk, args, (unsigned long)get_portal_tramp_fn(id), ra);
-    igloo_portal(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)&regs);
+    /*
+     * The caller's context may not sleep: a timer or network callback, a
+     * spinlock holder, or a kffi call the host made from a probe handler's
+     * portal call. Those take the atomic path (a reserved region page, no
+     * queued host work).
+     */
+    if (igloo_portal_context_atomic())
+        igloo_portal_atomic(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)&regs);
+    else
+        igloo_portal(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)&regs);
     return portal_tramp_regs_ret(&regs);
 }
 
