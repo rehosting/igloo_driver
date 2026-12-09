@@ -20,58 +20,44 @@
 #ifdef PORTAL_TRAMP_DIRECT
 
 /*
- * Direct trampolines: each one is a real function that builds that pt_regs
- * itself (portal_tramp_regs.h) and makes the hypercall. Nothing is registered
- * per trampoline, so handing one out costs no kprobe and needs no
- * CONFIG_KPROBES, and a call runs in its caller's context instead of a probe
- * handler's.
+ * Direct trampolines: a stub in portal_tramp_stubs.S branches to
+ * portal_tramp_common, which calls portal_tramp_hit() below with the saved
+ * argument registers. portal_tramp_hit builds the pt_regs the host expects
+ * (portal_tramp_regs.h) and makes the hypercall. Nothing is registered per
+ * trampoline, so handing one out costs no kprobe and needs no CONFIG_KPROBES,
+ * and a call runs in its caller's context instead of a probe handler's.
  *
- * notrace: nothing should ever trace these, and 8192 ftrace call sites would
- * only add to module load. noinline: the pt_regs frame lives here once, not
- * in every trampoline.
+ * All the C is shared: a trampoline costs PORTAL_TRAMP_STUB_SIZE bytes of
+ * text and no unwind entry or patch site.
+ *
+ * notrace: nothing should ever trace this.
  */
-#define PORTAL_TRAMP_PARAMS \
-    unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3, \
-    unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7
+extern char portal_tramp_stubs[];
 
 static void *get_portal_tramp_fn(int id);
 
-static noinline notrace portal_tramp_ret_t
-portal_tramp_hit(int id, PORTAL_TRAMP_PARAMS)
+__visible portal_tramp_ret_t notrace
+portal_tramp_hit(unsigned long token, const unsigned long *regargs,
+                 const unsigned long *entry_sp, unsigned long ra);
+
+__visible portal_tramp_ret_t notrace
+portal_tramp_hit(unsigned long token, const unsigned long *regargs,
+                 const unsigned long *entry_sp, unsigned long ra)
 {
     struct pt_regs regs;
     unsigned long stk[PORTAL_TRAMP_STK_WORDS];
-    const unsigned long args[PORTAL_TRAMP_NARGS] = { a0, a1, a2, a3, a4, a5, a6, a7 };
+    unsigned long args[PORTAL_TRAMP_NARGS];
+    long id = PORTAL_TRAMP_TOKEN_ID(token);
+    int i;
 
-    portal_tramp_fill_regs(&regs, stk, args, (unsigned long)get_portal_tramp_fn(id));
+    for (i = 0; i < PORTAL_TRAMP_NARGS; i++)
+        args[i] = i < PORTAL_TRAMP_NREG ? regargs[i] :
+                  entry_sp[PORTAL_TRAMP_STKOFF + i - PORTAL_TRAMP_NREG];
+
+    portal_tramp_fill_regs(&regs, stk, args, (unsigned long)get_portal_tramp_fn(id), ra);
     igloo_portal(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)&regs);
     return portal_tramp_regs_ret(&regs);
 }
-
-/*
- * Callers reach a trampoline through whatever pointer type the slot has --
- * file_operations, sysctl proc_handler, MTD ops, kffi -- mostly with fewer
- * than eight parameters. Calling an eight-parameter function through a
- * narrower pointer is undefined in C, and is safe here only because:
- *
- *   - every ABI involved is caller-cleans, so the callee never pops or
- *     resizes the caller's argument area; and
- *   - a trampoline only reads its incoming stack-argument slots (x86_64 a6,
- *     a7; arm a4-a7; mips o32 a4-a7), never writes them. When the caller
- *     passed fewer arguments those slots are the caller's own frame (its
- *     locals, its saved return address, o32's home area), which a read
- *     leaves intact.
- *
- * GCC may legally reuse incoming argument slots as spill space, which would
- * break the second point. The bodies stay a single call with the arguments
- * passed straight through so that it has no reason to; check the
- * disassembly of portal_tramp_fn_* for stores into the caller's frame when
- * changing them or the compiler flags.
- */
-#define PORTAL_TRAMP_FN(n) \
-    portal_tramp_ret_t notrace portal_tramp_fn_##n(PORTAL_TRAMP_PARAMS); \
-    portal_tramp_ret_t notrace portal_tramp_fn_##n(PORTAL_TRAMP_PARAMS) \
-    { return portal_tramp_hit(0x##n, a0, a1, a2, a3, a4, a5, a6, a7); }
 
 #else /* !PORTAL_TRAMP_DIRECT */
 
@@ -95,7 +81,11 @@ static void *get_portal_tramp_fn(int id)
 {
     if (id < 0 || id >= PORTAL_TRAMPOLINE_COUNT)
         return NULL;
+#ifdef PORTAL_TRAMP_DIRECT
+    return portal_tramp_stubs + (unsigned long)id * PORTAL_TRAMP_STUB_SIZE;
+#else
     return portal_tramp_table[id];
+#endif
 }
 
 static atomic_t tramp_id_counter = ATOMIC_INIT(0);

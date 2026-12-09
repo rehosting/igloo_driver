@@ -18,7 +18,7 @@ igloo-objs += igloo_hc.o igloo_debug.o hooks/syscalls_hc.o \
 		hooks/igloo_open.o hooks/signal_hc.o hooks/exit_hc.o \
 		abi_consts.o \
 		netdevs/igloonet.o \
-		$(PORTAL_OBJS)
+		$(PORTAL_OBJS) portal/portal_tramp_stubs.o
 
 # abi_consts.c only exists to put unreferenced enums in the DWARF (see the file).
 CFLAGS_abi_consts.o := -fno-eliminate-unused-debug-types
