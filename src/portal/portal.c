@@ -21,6 +21,7 @@
  */
 uint64_t portal_interrupt = 0;
 static unsigned long portal_events;
+struct portal_bounce *portal_bounce;
 
 void portal_raise_event(enum portal_event_bit bit)
 {
@@ -349,6 +350,10 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
             write_failed = true;
     }
 
+    /* Never leave the bounce buffer claimed by a call that is over. */
+    if (portal_bounce && READ_ONCE(portal_bounce->owner) == page)
+        smp_store_release(&portal_bounce->owner, 0);
+
     igloo_pr_debug("IGLOO: igloo_portal exit ret=%lu\n", ret);
     if (!from_slot)
         free_page(page);
@@ -399,7 +404,14 @@ int igloo_portal_fault(unsigned long num, unsigned long arg1, unsigned long arg2
 int igloo_portal_init(void)
 {
     portal_slots_init();
-    igloo_hypercall2(IGLOO_HYPER_REGISTER_MEM_REGION, (unsigned long) PAGE_SIZE - sizeof(region_header), 0);
+    portal_bounce = (struct portal_bounce *)__get_free_pages(GFP_KERNEL,
+                                                             get_order(PORTAL_BOUNCE_BYTES));
+    if (portal_bounce) {
+        portal_bounce->owner = 0;
+        portal_bounce->size = PORTAL_BOUNCE_BYTES - sizeof(*portal_bounce);
+    }
+    igloo_hypercall2(IGLOO_HYPER_REGISTER_MEM_REGION, (unsigned long) PAGE_SIZE - sizeof(region_header),
+                     (unsigned long) portal_bounce);
     igloo_hypercall2(IGLOO_HYPER_ENABLE_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, 0);
     igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, 1, 0);
     return 0;
