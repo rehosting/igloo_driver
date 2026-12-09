@@ -81,6 +81,8 @@ enum portal_ffi_status {
     PORTAL_FFI_OK = 0,
     PORTAL_FFI_BAD_FUNC = 1,        /* func_ptr is not a kernel address */
     PORTAL_FFI_TOO_MANY_WORDS = 2,  /* num_words > PORTAL_FFI_MAX_WORDS */
+    PORTAL_FFI_NO_ENDBR = 3,        /* x86 IBT on and the target has no ENDBR
+                                       (sealed at boot): the call would #CP */
 };
 
 #endif /* __PORTAL_ABI_H__ */

@@ -115,6 +115,50 @@ int igloo_printk(const char *fmt, ...)
 }
 
 
+#ifdef CONFIG_X86_KERNEL_IBT
+#include <asm/ibt.h>
+#include <asm/cpufeature.h>
+#include <linux/uaccess.h>
+
+/*
+ * With IBT (x86_64 6.13 has CONFIG_X86_KERNEL_IBT=y) an indirect call must
+ * land on an ENDBR, or the CPU raises #CP and the kernel panics. At boot (and
+ * at module load) the kernel overwrites the ENDBR of every function whose
+ * address objtool never saw taken -- not exported, not stored anywhere -- so
+ * an ffi_exec of such a function would be fatal. Refuse it instead. Only when
+ * IBT is actually on: the sealing happens whether or not the CPU enforces it,
+ * and without enforcement the call is fine. gen_endbr() rather than
+ * is_endbr(), which also accepts the seal's poison.
+ */
+static bool portal_ffi_ibt_refuses(unsigned long fn)
+{
+    u32 insn;
+
+    if (!cpu_feature_enabled(X86_FEATURE_IBT))
+        return false;
+    if (get_kernel_nofault(insn, (u32 *)fn))
+        return true;
+    return (insn & ~0x01000000U) != gen_endbr();    /* ENDBR32 -> ENDBR64 */
+}
+
+/*
+ * The host calls these by name, and nothing in the module takes their
+ * address, so objtool would seal them. Listing them here (as the trampoline
+ * stubs do in asm) keeps their ENDBR.
+ */
+static void *const portal_ffi_noseal[] __used
+    __attribute__((section(".discard.ibt_endbr_noseal"))) = {
+    igloo_test_function, igloo_test_64b_function, igloo_test_mixed_function,
+    igloo_test_function16, igloo_test_mixed16, igloo_test_call_cb,
+    igloo_kzalloc, igloo_kfree, igloo_printk,
+};
+#else
+static inline bool portal_ffi_ibt_refuses(unsigned long fn)
+{
+    return false;
+}
+#endif
+
 /*
  * The one call every ffi_exec makes: PORTAL_FFI_MAX_WORDS word parameters,
  * so the compiler places argument word n where the ABI places the n-th
@@ -169,6 +213,12 @@ void handle_op_ffi_exec(portal_region *mem_region)
         igloo_pr_debug("igloo: Too many argument words (%u > %d)\n",
                        ffi_data->num_words, PORTAL_FFI_MAX_WORDS);
         ffi_data->status = PORTAL_FFI_TOO_MANY_WORDS;
+        return;
+    }
+    if (portal_ffi_ibt_refuses(fn)) {
+        igloo_pr_debug("igloo: %pS has no ENDBR; refusing the call under IBT\n",
+                       (void *)fn);
+        ffi_data->status = PORTAL_FFI_NO_ENDBR;
         return;
     }
     for (i = ffi_data->num_words; i < PORTAL_FFI_MAX_WORDS; i++)
