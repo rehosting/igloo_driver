@@ -40,15 +40,11 @@ EXTRA_CFLAGS += -I$(srctree)/drivers/igloobase \
 			 -I$(PWD)/hooks
 
 PORTAL_TRAMP_GEN := $(src)/portal/portal_tramp_gen.h
-PORTAL_FFI_GEN := $(src)/portal/ffi_stubs_generated.h
 
 $(PORTAL_TRAMP_GEN): $(src)/../scripts/gen_portal_tramp.py
 	python3 $< > $@
 
-$(PORTAL_FFI_GEN): $(src)/../scripts/gen_ffi_stubs.py
-	python3 $< $@
-
-all: $(PORTAL_TRAMP_GEN) $(PORTAL_FFI_GEN)
+all: $(PORTAL_TRAMP_GEN)
 	$(MAKE) -C $(KDIR) M=$(PWD) ARCH=$(ARCH) EXTRA_CFLAGS="$(EXTRA_CFLAGS)" \
 		CROSS_COMPILE=$(CROSS_COMPILE) modules
 

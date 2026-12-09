@@ -4,7 +4,6 @@
 
 #include "portal_types.h"
 #include "portal_tramp.h"
-#include "ffi_stubs_generated.h"
 
 int igloo_test_function(int a, int b, int c, int d, int e, int f, int g, int h);
 int igloo_test_64b_function(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h);
@@ -66,44 +65,70 @@ int igloo_printk(const char *fmt, ...)
 
 
 /*
- * Execute a function through the FFI mechanism
- * This allows calling kernel functions dynamically with up to 12 arguments
+ * The one call every ffi_exec makes: PORTAL_FFI_MAX_WORDS word parameters,
+ * so the compiler places argument word n where the ABI places the n-th
+ * word-sized argument. Words past what the callee takes are ignored (every
+ * ABI here is caller-cleans), and the host zeroes the ones it does not use.
+ * A 16-parameter prototype also makes the caller allocate the ppc64 ELFv2
+ * parameter save area, which a variadic callee (printk, snprintf) stores
+ * its register arguments into.
+ */
+typedef unsigned long long (*portal_ffi_fn_t)(
+    unsigned long, unsigned long, unsigned long, unsigned long,
+    unsigned long, unsigned long, unsigned long, unsigned long,
+    unsigned long, unsigned long, unsigned long, unsigned long,
+    unsigned long, unsigned long, unsigned long, unsigned long);
+
+static noinline unsigned long long portal_ffi_call_words(unsigned long fn,
+                                                         const uint64_t *a)
+{
+#define W(i) ((unsigned long)a[i])
+    return ((portal_ffi_fn_t)fn)(W(0), W(1), W(2), W(3), W(4), W(5), W(6), W(7),
+                                 W(8), W(9), W(10), W(11), W(12), W(13), W(14), W(15));
+#undef W
+}
+
+/*
+ * Execute a function through the FFI mechanism: call func_ptr with the
+ * argument words the host laid out (struct portal_ffi_call, portal_types.h).
+ * A refused call is still answered with the struct, its status saying why.
  */
 void handle_op_ffi_exec(portal_region *mem_region)
 {
     struct portal_ffi_call *ffi_data;
-    
-    igloo_pr_debug("igloo: Handling HYPER_OP_FFI_EXEC\n");
-    
-    /* Map the data buffer to our FFI structure */
-    ffi_data = (struct portal_ffi_call *)PORTAL_DATA(mem_region);
+    unsigned long fn;
+    unsigned int i;
 
-    /* Validate function pointer */
-    if (!ffi_data->func_ptr || !igloo_is_kernel_addr((unsigned long)ffi_data->func_ptr)) {
-        igloo_pr_debug("igloo: Invalid function pointer %p\n", (void *)(unsigned long)ffi_data->func_ptr);
-        mem_region->header.op = HYPER_RESP_READ_FAIL;
-        return;
-    }
-    
-    /* Safety check on number of arguments - limit to 8 */
-    if (ffi_data->num_args > 8) {
-        igloo_pr_debug("igloo: Too many arguments (%u > 8)\n", ffi_data->num_args);
-        mem_region->header.op = HYPER_RESP_READ_FAIL;
-        return;
-    }
-    
-    igloo_pr_debug("igloo: Calling function at %p with %u arguments (sig_mask: 0x%x)\n", 
-                  (void *)(unsigned long)ffi_data->func_ptr, ffi_data->num_args, ffi_data->sig_mask);
-    
-    /* * The generated jump table handles all casting, architecture alignment,
-     * and execution natively using the compiler's ABI rules. 
-     * It automatically assigns the return value to ffi_data->result.
-     */
-    dispatch_ffi_call(ffi_data, ffi_data->sig_mask);
-    
-    igloo_pr_debug("igloo: Function call completed with result: %llu\n", (unsigned long long)ffi_data->result);
+    BUILD_BUG_ON(PORTAL_FFI_MAX_WORDS != 16);   /* portal_ffi_fn_t's arity */
+
+    igloo_pr_debug("igloo: Handling HYPER_OP_FFI_EXEC\n");
+
+    ffi_data = (struct portal_ffi_call *)PORTAL_DATA(mem_region);
+    fn = (unsigned long)ffi_data->func_ptr;
+    ffi_data->result = 0;
     mem_region->header.op = HYPER_RESP_READ_OK;
     mem_region->header.size = sizeof(struct portal_ffi_call);
+
+    if (!fn || !igloo_is_kernel_addr(fn)) {
+        igloo_pr_debug("igloo: Invalid function pointer %p\n", (void *)fn);
+        ffi_data->status = PORTAL_FFI_BAD_FUNC;
+        return;
+    }
+    if (ffi_data->num_words > PORTAL_FFI_MAX_WORDS) {
+        igloo_pr_debug("igloo: Too many argument words (%u > %d)\n",
+                       ffi_data->num_words, PORTAL_FFI_MAX_WORDS);
+        ffi_data->status = PORTAL_FFI_TOO_MANY_WORDS;
+        return;
+    }
+    for (i = ffi_data->num_words; i < PORTAL_FFI_MAX_WORDS; i++)
+        ffi_data->args[i] = 0;
+
+    igloo_pr_debug("igloo: Calling function at %p with %u argument words\n",
+                   (void *)fn, ffi_data->num_words);
+    ffi_data->status = PORTAL_FFI_OK;
+    ffi_data->result = portal_ffi_call_words(fn, ffi_data->args);
+    igloo_pr_debug("igloo: Function call completed with result: %llu\n",
+                   (unsigned long long)ffi_data->result);
 }
 
 /*

@@ -1,6 +1,7 @@
 #ifndef __PORTAL_TYPES_H__
 #define __PORTAL_TYPES_H__
 #include "portal_op_list.h"
+#include "portal_abi.h"
 
 #include <linux/types.h>
 
@@ -157,13 +158,30 @@ struct osi_result_header {
     uint64_t total_count;       // Total number of items available
 };
 
-/* Define the FFI execution structure */
+/*
+ * An ffi_exec request (portal_ffi.c). The host lays out the call's argument
+ * WORDS -- register-sized slots, in the order the C ABI assigns them -- and
+ * the driver calls func_ptr through a prototype of PORTAL_FFI_MAX_WORDS
+ * unsigned long parameters, so the compiler puts word n wherever the ABI puts
+ * the n-th word-sized argument (register or stack). On a 32-bit kernel a
+ * 64-bit integer is two words, in the order the ABI passes its halves, after
+ * a zero pad word on arm, mips o32 and ppc32 when it would start at an odd
+ * word; the host does that layout. args[] is u64 so the struct is the same
+ * on 32- and 64-bit kernels; the driver passes each as an unsigned long.
+ *
+ * result is the callee's return as an unsigned long long: a 64-bit return on
+ * a 32-bit kernel is its register pair; a narrower one is the first register
+ * of that pair (the high half of result on a big-endian 32-bit kernel).
+ *
+ * status is an enum portal_ffi_status, set by the driver; result is only
+ * meaningful when it is PORTAL_FFI_OK.
+ */
 struct portal_ffi_call {
-    unsigned long func_ptr;       /* Pointer to the function to call */
-    uint32_t num_args;       /* Number of arguments (up to 8) */
-    uint32_t sig_mask;       /* Signature bitmask */
-    uint64_t args[8];        /* MUST be uint64_t */
-    uint64_t result;         /* Return value */
+    unsigned long func_ptr;                 /* the function to call */
+    uint32_t num_words;                     /* argument words used */
+    int32_t status;                         /* enum portal_ffi_status */
+    uint64_t args[PORTAL_FFI_MAX_WORDS];    /* argument words */
+    uint64_t result;                        /* return value */
 };
 
 /* Structure for trampoline generate operation */

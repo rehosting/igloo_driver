@@ -33,10 +33,10 @@ kernelsmith.buildModule {
   name = "igloo-${version}-${target}${pkgs.lib.optionalString testKnobs "-test-knobs"}";
   inherit version src kernel;
 
-  # src/Makefile is not a bare `obj-m :=` file. Its default target generates two
-  # headers (portal_tramp_gen.h, ffi_stubs_generated.h) with python3 and only
-  # then re-enters kbuild. Driving kbuild directly would skip the codegen and
-  # fail on the missing headers -- see buildModule's `entry` documentation.
+  # src/Makefile is not a bare `obj-m :=` file. Its default target generates a
+  # header (portal_tramp_gen.h) with python3 and only then re-enters kbuild.
+  # Driving kbuild directly would skip the codegen and fail on the missing
+  # header -- see buildModule's `entry` documentation.
   entry = "wrapper";
 
   nativeBuildInputs = [ pkgs.python3 ];
