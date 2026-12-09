@@ -39,6 +39,8 @@ bool igloo_is_kernel_addr(unsigned long addr);
 
 #define CHUNK_SIZE (PAGE_SIZE - sizeof(region_header))
 
+extern struct portal_bounce *portal_bounce;
+
 // Define handler function type
 typedef void (*portal_op_handler)(portal_region *mem_region);
 

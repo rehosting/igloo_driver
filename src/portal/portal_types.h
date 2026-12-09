@@ -44,6 +44,25 @@ typedef union {
     uint8_t raw[PAGE_SIZE - sizeof(region_header)]; // Raw data buffer
 } portal_region;
 
+/*
+ * One kernel buffer the host can fill directly (it is kernel memory, so a
+ * host write is safe) and hand over with HYPER_OP_WRITE_LAST, so a user
+ * write larger than a portal region still costs one round trip. Its address
+ * is the second argument of IGLOO_HYPER_REGISTER_MEM_REGION (0: none).
+ *
+ * owner: 0 when free. The host claims it only when it reads 0, by writing
+ * the portal region address of the call it fills it for, and sends that
+ * call's WRITE_LAST with header.size up to @size and no data in the region.
+ * The guest copies data[] to header.addr with copy_to_user() and writes 0.
+ * Each value has one writer, so neither side read-modify-writes it.
+ */
+#define PORTAL_BOUNCE_BYTES (64 * 1024)
+struct portal_bounce {
+    unsigned long owner;
+    unsigned long size;     /* bytes of data[] */
+    uint8_t data[];
+};
+
 // OSI data structures based on osi_types.h
 struct osi_proc_handle {
 	uint64_t pid;
