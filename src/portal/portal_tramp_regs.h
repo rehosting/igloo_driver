@@ -29,6 +29,7 @@
 #define PORTAL_TRAMP_REGS_H
 
 #include <linux/types.h>
+#include <linux/errno.h>
 #include <linux/string.h>
 #include <asm/ptrace.h>
 #include "portal_tramp_stub.h"
@@ -251,6 +252,44 @@ portal_tramp_regs_ret(const struct pt_regs *r)
 #elif defined(CONFIG_LOONGARCH)
     return r->regs[4];
 #endif
+#endif
+}
+
+/*
+ * The host's result, unless it already is an error, becomes -EFAULT: the
+ * host's user-memory output for this call faulted in copy_to_user, which a
+ * real read()/ioctl()/sysctl handler reports as -EFAULT. Only the word
+ * result is set right. On 32-bit the pair's second register gets the sign
+ * word, so a 64-bit result is -EFAULT on little-endian only; no callback
+ * that returns one (llseek) writes user memory.
+ */
+#if defined(CONFIG_X86_64)
+#define PORTAL_TRAMP_RET0(r) ((r)->ax)
+#elif defined(CONFIG_ARM)
+#define PORTAL_TRAMP_RET0(r) ((r)->ARM_r0)
+#define PORTAL_TRAMP_RET1(r) ((r)->ARM_r1)
+#elif defined(CONFIG_ARM64)
+#define PORTAL_TRAMP_RET0(r) ((r)->regs[0])
+#elif defined(CONFIG_MIPS)
+#define PORTAL_TRAMP_RET0(r) ((r)->regs[2])
+#define PORTAL_TRAMP_RET1(r) ((r)->regs[3])
+#elif defined(CONFIG_PPC)
+#define PORTAL_TRAMP_RET0(r) ((r)->gpr[3])
+#define PORTAL_TRAMP_RET1(r) ((r)->gpr[4])
+#elif defined(CONFIG_RISCV)
+#define PORTAL_TRAMP_RET0(r) ((r)->a0)
+#elif defined(CONFIG_LOONGARCH)
+#define PORTAL_TRAMP_RET0(r) ((r)->regs[4])
+#endif
+
+static __always_inline void
+portal_tramp_regs_efault(struct pt_regs *r)
+{
+    if ((long)PORTAL_TRAMP_RET0(r) < 0)
+        return;
+    PORTAL_TRAMP_RET0(r) = -EFAULT;
+#if defined(PORTAL_TRAMP_RET1) && BITS_PER_LONG == 32
+    PORTAL_TRAMP_RET1(r) = ~0UL;
 #endif
 }
 

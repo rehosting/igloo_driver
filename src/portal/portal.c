@@ -96,6 +96,13 @@ static bool handle_post_memregion(portal_region *mem_region){
     return true;
 }
 
+/* The write op just handled targeted user memory and failed. */
+static bool user_write_failed(const portal_region *region)
+{
+    return region->header.op == HYPER_RESP_WRITE_FAIL &&
+           !igloo_is_kernel_addr(region->header.addr);
+}
+
 void check_portal_interrupt(void){
     unsigned long events;
 
@@ -112,8 +119,24 @@ void check_portal_interrupt(void){
 
 int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
 {
+    return igloo_portal_fault(num, arg1, arg2, NULL);
+}
+
+/*
+ * igloo_portal, and if @user_write_fault is not NULL, set it when the call
+ * ended with HYPER_OP_WRITE_LAST and a write to user memory in it failed
+ * (copy_to_user faulted: a read-only mapping, an unmapped address). Ending
+ * with WRITE_LAST is how the host says its user writes were the call's
+ * output (it defers them and never looks at their replies), so a trampoline
+ * reports the fault to its caller as -EFAULT, as the real fop would.
+ */
+int igloo_portal_fault(unsigned long num, unsigned long arg1, unsigned long arg2,
+                       bool *user_write_fault)
+{
     unsigned long ret, page;
     portal_region *region;
+    bool write_failed = false;
+    int op;
     igloo_pr_debug("IGLOO: igloo_portal entry num=%lu arg1=%lx arg2=%lx\n", num, arg1, arg2);
     
     if (num != IGLOO_HYPER_PORTAL_INTERRUPT){
@@ -137,10 +160,15 @@ int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
     for (;;) {
         // Make the hypercall to get the next operation from the hypervisor
         ret = igloo_hypercall4(num, arg1, arg2, (unsigned long) region, region->header.op);
+        op = region->header.op;
         // if no responses -> break
         if (!handle_post_memregion(region)) {
+            if (op == HYPER_OP_WRITE_LAST && user_write_fault)
+                *user_write_fault = write_failed || user_write_failed(region);
             break;
         }
+        if (op == HYPER_OP_WRITE && user_write_failed(region))
+            write_failed = true;
     }
 
     igloo_pr_debug("portal call exit: ret=%lu\n", ret);

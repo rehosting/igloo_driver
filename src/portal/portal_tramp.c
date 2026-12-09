@@ -48,6 +48,7 @@ portal_tramp_hit(unsigned long token, const unsigned long *regargs,
     unsigned long stk[PORTAL_TRAMP_STK_WORDS];
     unsigned long args[PORTAL_TRAMP_NARGS];
     long id = PORTAL_TRAMP_TOKEN_ID(token);
+    bool fault = false;
     int i;
 
     for (i = 0; i < PORTAL_TRAMP_NARGS; i++)
@@ -55,7 +56,9 @@ portal_tramp_hit(unsigned long token, const unsigned long *regargs,
                   entry_sp[PORTAL_TRAMP_STKOFF + i - PORTAL_TRAMP_NREG];
 
     portal_tramp_fill_regs(&regs, stk, args, (unsigned long)get_portal_tramp_fn(id), ra);
-    igloo_portal(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)&regs);
+    igloo_portal_fault(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)&regs, &fault);
+    if (fault)
+        portal_tramp_regs_efault(&regs);
     return portal_tramp_regs_ret(&regs);
 }
 
