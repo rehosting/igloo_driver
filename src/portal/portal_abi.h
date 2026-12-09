@@ -67,4 +67,20 @@ enum portal_tramp_abi {
     PORTAL_TRAMP_STACK_ARGS = 1,
 };
 
+/*
+ * ffi_exec (struct portal_ffi_call). PORTAL_FFI_MAX_WORDS is how many argument
+ * words a call may pass; the host lays them out (see portal_types.h). A driver
+ * without this enum took at most eight typed arguments and a signature mask.
+ */
+enum portal_ffi_abi {
+    PORTAL_FFI_MAX_WORDS = 16,
+};
+
+/* portal_ffi_call.status: why an ffi_exec was refused (0: it was made). */
+enum portal_ffi_status {
+    PORTAL_FFI_OK = 0,
+    PORTAL_FFI_BAD_FUNC = 1,        /* func_ptr is not a kernel address */
+    PORTAL_FFI_TOO_MANY_WORDS = 2,  /* num_words > PORTAL_FFI_MAX_WORDS */
+};
+
 #endif /* __PORTAL_ABI_H__ */
