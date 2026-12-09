@@ -5,8 +5,8 @@
  * struct pt_regs by the kernel calling convention -- argument registers, then
  * the stack at regs->sp -- and leaves its return value in the return register.
  * A kprobe on an empty function used to supply that pt_regs. A direct
- * trampoline is a real function of PORTAL_TRAMP_NARGS word arguments, so it
- * builds the same view itself:
+ * trampoline (portal_tramp_stubs.S) passes PORTAL_TRAMP_NARGS argument words
+ * to portal_tramp_hit(), which builds the same view itself:
  *
  *   portal_tramp_fill_regs()  argument registers, a copy of the stack
  *                             arguments at the offsets the host reads
@@ -18,16 +18,12 @@
  *                             the register pair of a 64-bit result (loff_t),
  *                             in the order the C ABI returns it.
  *
- * What differs from the probe's view: the return address. The probe showed
- * the caller's (x86_64 at [sp], arm lr, arm64 x30, mips ra, ppc link,
- * riscv/loongarch ra); here those read 0, so PtRegsWrapper.get_retaddr() on a
- * trampoline's regs gives 0. Nothing in Penguin reads it. Passing
- * __builtin_return_address(0) down from each trampoline would restore it, but
- * it is one more argument on all 8192: on x86_64 6.13 that grew the module's
- * text and ORC tables by about 370 KB.
+ * The return address is the caller's, as the probe showed it (x86_64 at [sp],
+ * arm lr, arm64 x30, mips ra, ppc link, riscv/loongarch ra): the stub leaves
+ * it alone and portal_tramp_common passes it down.
  *
- * PORTAL_TRAMP_DIRECT is defined for the architectures handled here; any other
- * keeps the probe-based trampolines in portal_tramp.c.
+ * PORTAL_TRAMP_DIRECT (portal_tramp_stub.h) is defined for the architectures
+ * handled here; any other keeps the probe-based trampolines in portal_tramp.c.
  */
 #ifndef PORTAL_TRAMP_REGS_H
 #define PORTAL_TRAMP_REGS_H
@@ -35,12 +31,7 @@
 #include <linux/types.h>
 #include <linux/string.h>
 #include <asm/ptrace.h>
-
-#if defined(CONFIG_X86_64) || defined(CONFIG_ARM) || defined(CONFIG_ARM64) || \
-    defined(CONFIG_MIPS) || defined(CONFIG_PPC) || defined(CONFIG_RISCV) || \
-    defined(CONFIG_LOONGARCH)
-#define PORTAL_TRAMP_DIRECT 1
-#endif
+#include "portal_tramp_stub.h"
 
 #ifdef PORTAL_TRAMP_DIRECT
 
@@ -58,6 +49,36 @@
  * every fill below.
  */
 #define PORTAL_TRAMP_NARGS 8
+
+/*
+ * Where portal_tramp_common finds them: the first PORTAL_TRAMP_NREG in the
+ * argument registers it saved (regargs), the rest on the caller's stack at
+ * entry_sp[PORTAL_TRAMP_STKOFF + (n - PORTAL_TRAMP_NREG)].
+ */
+#if defined(CONFIG_X86_64)
+#define PORTAL_TRAMP_NREG 6
+#define PORTAL_TRAMP_STKOFF 1   /* above the return address */
+#elif defined(CONFIG_ARM)
+#define PORTAL_TRAMP_NREG 4
+#define PORTAL_TRAMP_STKOFF 0
+#elif defined(CONFIG_MIPS) && BITS_PER_LONG == 32
+#define PORTAL_TRAMP_NREG 4
+#define PORTAL_TRAMP_STKOFF 4   /* above the a0-a3 home area */
+#else
+#define PORTAL_TRAMP_NREG 8
+#define PORTAL_TRAMP_STKOFF 0
+#endif
+
+/* The id from the token a stub leaves (see portal_tramp_stub.h). */
+#if defined(CONFIG_RISCV)
+#define PORTAL_TRAMP_TOKEN_ID(t) \
+    ((long)((t) - 4 - (unsigned long)portal_tramp_stubs) / PORTAL_TRAMP_STUB_SIZE)
+#elif defined(CONFIG_LOONGARCH)
+#define PORTAL_TRAMP_TOKEN_ID(t) \
+    ((long)((t) - (unsigned long)portal_tramp_stubs) / PORTAL_TRAMP_STUB_SIZE)
+#else
+#define PORTAL_TRAMP_TOKEN_ID(t) ((long)(t))
+#endif
 
 /*
  * The stack copy r->sp points at. PORTAL_TRAMP_STK_ARG8 is the word at which
@@ -99,19 +120,21 @@ typedef unsigned long portal_tramp_ret_t;
 
 static __always_inline void
 portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
-                       const unsigned long *a, unsigned long pc)
+                       const unsigned long *a, unsigned long pc,
+                       unsigned long ra)
 {
     memset(r, 0, sizeof(*r));
     memset(stk, 0, PORTAL_TRAMP_STK_WORDS * sizeof(*stk));
 #if defined(CONFIG_X86_64)
     /* rdi rsi rdx rcx r8 r9; the host reads stack argument n at sp + 8 + 8n
-     * (sp points at the return address on entry; stk[0] stays 0). */
+     * (sp points at the return address on entry). */
     r->di = a[0];
     r->si = a[1];
     r->dx = a[2];
     r->cx = a[3];
     r->r8 = a[4];
     r->r9 = a[5];
+    stk[0] = ra;
     stk[1] = a[6];
     stk[2] = a[7];
     r->sp = (unsigned long)stk;
@@ -129,6 +152,7 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
     stk[2] = a[6];
     stk[3] = a[7];
     r->ARM_sp = (unsigned long)stk;
+    r->ARM_lr = ra;
     r->ARM_pc = pc;
     r->ARM_cpsr = SVC_MODE;
 #elif defined(CONFIG_ARM64)
@@ -138,6 +162,7 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
             r->regs[i] = a[i];
     }
     r->sp = (unsigned long)stk;
+    r->regs[30] = ra;
     r->pc = pc;
     r->pstate = PSR_MODE_EL1h;  /* nRW clear: not an AArch32 call */
 #elif defined(CONFIG_MIPS)
@@ -153,6 +178,7 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
     memcpy(stk, a, PORTAL_TRAMP_NARGS * sizeof(*a));
 #endif
     r->regs[29] = (unsigned long)stk;
+    r->regs[31] = ra;
     r->cp0_epc = pc;
 #elif defined(CONFIG_PPC)
     {
@@ -161,6 +187,7 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
             r->gpr[3 + i] = a[i];
     }
     r->gpr[1] = (unsigned long)stk;
+    r->link = ra;
     r->nip = pc;
 #elif defined(CONFIG_RISCV)
     r->a0 = a[0];
@@ -172,6 +199,7 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
     r->a6 = a[6];
     r->a7 = a[7];
     r->sp = (unsigned long)stk;
+    r->ra = ra;
     r->epc = pc;
     r->status = SR_SPP;
 #elif defined(CONFIG_LOONGARCH)
@@ -182,6 +210,7 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
             r->regs[4 + i] = a[i];
     }
     r->regs[3] = (unsigned long)stk;
+    r->regs[1] = ra;
     r->csr_era = pc;
 #endif
 }
