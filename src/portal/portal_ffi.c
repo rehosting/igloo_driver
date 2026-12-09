@@ -5,9 +5,25 @@
 #include "portal_types.h"
 #include "portal_tramp.h"
 
+/*
+ * Targets for the host's kffi tests. In each, the compiler -- not the host --
+ * encodes or decodes one side of the call, so a host that lays out argument
+ * words wrongly cannot agree with itself by accident.
+ */
+struct igloo_cb_vals {
+    int a; u64 b; int c; int d; u64 e; int f; u64 g; int h;
+    int i; int j; int k; u64 l;
+};
+typedef u64 (*igloo_test_cb_t)(int a, u64 b, int c, int d, u64 e, int f, u64 g,
+                               int h, int i, int j, int k, u64 l);
+
 int igloo_test_function(int a, int b, int c, int d, int e, int f, int g, int h);
 int igloo_test_64b_function(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h);
 int igloo_test_mixed_function(int a, uint64_t b, int c, uint64_t d, int e, uint64_t f, int g, uint64_t h);
+int igloo_test_function16(int a, int b, int c, int d, int e, int f, int g, int h,
+                          int i, int j, int k, int l, int m, int n, int o, int p);
+u64 igloo_test_mixed16(int a, u64 b, int c, int d, u64 e, int f, u64 g, int h, u64 i);
+u64 igloo_test_call_cb(igloo_test_cb_t cb, const struct igloo_cb_vals *v);
 void *igloo_kzalloc(size_t size);
 void igloo_kfree(void *ptr);
 int igloo_printk(const char *fmt, ...);
@@ -31,6 +47,41 @@ int igloo_test_mixed_function(int a, uint64_t b, int c, uint64_t d, int e, uint6
     printk(KERN_EMERG "igloo: test_mixed_function called with args: %d %llx %d %llx %d %llx %d %llx\n", 
            a, b, c, d, e, f, g, h);
     return a + c + e + g + (int)(b + d + f + h);
+}
+
+/* 16 int words: every one past the argument registers is on the stack. */
+int igloo_test_function16(int a, int b, int c, int d, int e, int f, int g, int h,
+                          int i, int j, int k, int l, int m, int n, int o, int p)
+{
+    printk(KERN_EMERG "igloo: test_function16 called with args: "
+           "%x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x\n",
+           a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p);
+    return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p;
+}
+
+/*
+ * Nine parameters: 9 words on a 64-bit kernel, exactly 16 on arm and mips o32
+ * (pad words in front of b, g and i). The 64-bit result has both halves set,
+ * so a host that keeps only one register of the returned pair sees it.
+ */
+u64 igloo_test_mixed16(int a, u64 b, int c, int d, u64 e, int f, u64 g, int h, u64 i)
+{
+    printk(KERN_EMERG "igloo: test_mixed16 called with args: "
+           "%d %llx %d %d %llx %d %llx %d %llx\n", a, b, c, d, e, f, g, h, i);
+    return (u64)(s64)a + 2 * b + 3 * (u64)(s64)c + 4 * (u64)(s64)d + 5 * e +
+           6 * (u64)(s64)f + 7 * g + 8 * (u64)(s64)h + 9 * i;
+}
+
+/*
+ * Calls cb (a kffi callback, i.e. a trampoline) with twelve typed arguments:
+ * 12 words on a 64-bit kernel, 18 on arm and mips o32, so the trampoline's
+ * host reads stack arguments past the sixteenth word. Returns cb's result.
+ */
+u64 igloo_test_call_cb(igloo_test_cb_t cb, const struct igloo_cb_vals *v)
+{
+    if (!cb || !v)
+        return 0;
+    return cb(v->a, v->b, v->c, v->d, v->e, v->f, v->g, v->h, v->i, v->j, v->k, v->l);
 }
 
 void* igloo_kzalloc(size_t size)
