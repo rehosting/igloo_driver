@@ -337,6 +337,24 @@ out:
     return ret;
 }
 
+/*
+ * For callers that can run in either kind of context (direct trampolines run
+ * in whatever context calls them): interrupts and softirqs, irqs off, a
+ * preempt-disabled section where the kernel counts those, or the host's ops
+ * inside an atomic portal call on this CPU (a kffi call that reaches a
+ * trampoline from a kprobe handler's callback).
+ */
+bool igloo_portal_context_atomic(void)
+{
+    if (in_interrupt() || irqs_disabled())
+        return true;
+#ifdef CONFIG_PREEMPT_COUNT
+    if (preempt_count())
+        return true;
+#endif
+    return this_cpu_read(portal_slots.depth) != 0;
+}
+
 int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
 {
     return __igloo_portal(num, arg1, arg2, false);
