@@ -269,6 +269,8 @@ void handle_op_write(portal_region *mem_region)
                 addr, size, resp);
             mem_region->header.op = HYPER_RESP_WRITE_FAIL;
         }
+    } else if (size > CHUNK_SIZE) {
+        mem_region->header.op = HYPER_RESP_WRITE_FAIL;
     } else {
         // Handle user memory writes - use copy_to_user
         resp = portal_copy_to_user(
@@ -297,6 +299,20 @@ void handle_op_write(portal_region *mem_region)
  */
 void handle_op_write_last(portal_region *mem_region)
 {
+    struct portal_bounce *b = portal_bounce;
+    unsigned long addr = mem_region->header.addr;
+    size_t size = mem_region->header.size;
+
+    /* The host filled the bounce buffer for this call (see portal_types.h). */
+    if (b && READ_ONCE(b->owner) == (unsigned long)mem_region) {
+        if (size > b->size || igloo_is_kernel_addr(addr) ||
+            portal_copy_to_user((void __user *)addr, b->data, size))
+            mem_region->header.op = HYPER_RESP_WRITE_FAIL;
+        else
+            mem_region->header.op = HYPER_RESP_WRITE_OK;
+        smp_store_release(&b->owner, 0);
+        return;
+    }
     handle_op_write(mem_region);
 }
 
