@@ -8,7 +8,10 @@
 /*
  * Targets for the host's kffi tests. In each, the compiler -- not the host --
  * encodes or decodes one side of the call, so a host that lays out argument
- * words wrongly cannot agree with itself by accident.
+ * words wrongly cannot agree with itself by accident. noinline: the host
+ * needs each one's signature in the ISF, and GCC (x86_64 6.13) otherwise
+ * described igloo_test_call_cb as an abstract inline instance, which
+ * dwarf2json leaves out of the ISF's functions.
  */
 struct igloo_cb_vals {
     int a; u64 b; int c; int d; u64 e; int f; u64 g; int h;
@@ -50,7 +53,7 @@ int igloo_test_mixed_function(int a, uint64_t b, int c, uint64_t d, int e, uint6
 }
 
 /* 16 int words: every one past the argument registers is on the stack. */
-int igloo_test_function16(int a, int b, int c, int d, int e, int f, int g, int h,
+noinline int igloo_test_function16(int a, int b, int c, int d, int e, int f, int g, int h,
                           int i, int j, int k, int l, int m, int n, int o, int p)
 {
     printk(KERN_EMERG "igloo: test_function16 called with args: "
@@ -64,7 +67,7 @@ int igloo_test_function16(int a, int b, int c, int d, int e, int f, int g, int h
  * (pad words in front of b, g and i). The 64-bit result has both halves set,
  * so a host that keeps only one register of the returned pair sees it.
  */
-u64 igloo_test_mixed16(int a, u64 b, int c, int d, u64 e, int f, u64 g, int h, u64 i)
+noinline u64 igloo_test_mixed16(int a, u64 b, int c, int d, u64 e, int f, u64 g, int h, u64 i)
 {
     printk(KERN_EMERG "igloo: test_mixed16 called with args: "
            "%d %llx %d %d %llx %d %llx %d %llx\n", a, b, c, d, e, f, g, h, i);
@@ -77,7 +80,7 @@ u64 igloo_test_mixed16(int a, u64 b, int c, int d, u64 e, int f, u64 g, int h, u
  * 12 words on a 64-bit kernel, 18 on arm and mips o32, so the trampoline's
  * host reads stack arguments past the sixteenth word. Returns cb's result.
  */
-u64 igloo_test_call_cb(igloo_test_cb_t cb, const struct igloo_cb_vals *v)
+noinline u64 igloo_test_call_cb(igloo_test_cb_t cb, const struct igloo_cb_vals *v)
 {
     if (!cb || !v)
         return 0;
