@@ -56,4 +56,15 @@ enum portal_event_bit {
     PORTAL_EVENT_NETDEV_BIT = 1,  /* a netdev was registered/renamed in init_net */
 };
 
+/*
+ * Trampoline argument passing. PORTAL_TRAMP_STACK_ARGS = 1: the pt_regs a
+ * trampoline call hands the host (IGLOO_HYP_TRAMP_HIT) has the caller's real
+ * stack pointer, so the host reads stack arguments where the caller put them
+ * and a callback may take any number of argument words. A driver without
+ * this enum passed a copy of the first eight words only.
+ */
+enum portal_tramp_abi {
+    PORTAL_TRAMP_STACK_ARGS = 1,
+};
+
 #endif /* __PORTAL_ABI_H__ */
