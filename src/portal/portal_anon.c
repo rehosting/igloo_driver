@@ -149,15 +149,29 @@ static unsigned int igloo_sockfs_proxy_poll(struct file *file, struct socket *so
     return POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
 }
 
+/*
+ * The sock this file's socket owns came from sk_alloc() in
+ * handle_op_sockfs_create_socket(), which also took a reference on
+ * igloo_dummy_proto's owner (this module). Nothing else frees it: there is no
+ * real protocol behind it, and sock_release() only clears sock->sk after
+ * ->release. So free it here, which drops that module reference; otherwise
+ * every socket the host hands out leaks its struct sock and pins the module.
+ */
 static int igloo_sockfs_proxy_release(struct socket *sock) {
-    struct portal_sockfs_entry *pe = sock->sk ? sock->sk->sk_user_data : NULL;
+    struct sock *sk = sock->sk;
+    struct portal_sockfs_entry *pe = sk ? sk->sk_user_data : NULL;
     int ret = 0;
-    
+
     if (pe) {
         if (pe->python_release) {
             ret = pe->python_release(sock);
         }
-        kfree(pe); 
+        kfree(pe);
+    }
+    if (sk) {
+        sk->sk_user_data = NULL;
+        sock->sk = NULL;
+        sk_free(sk);
     }
     return ret;
 }
