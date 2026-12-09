@@ -5,14 +5,15 @@
  * struct pt_regs by the kernel calling convention -- argument registers, then
  * the stack at regs->sp -- and leaves its return value in the return register.
  * A kprobe on an empty function used to supply that pt_regs. A direct
- * trampoline (portal_tramp_stubs.S) passes PORTAL_TRAMP_NARGS argument words
- * to portal_tramp_hit(), which builds the same view itself:
+ * trampoline (portal_tramp_stubs.S) passes its argument registers and the
+ * caller's stack pointer to portal_tramp_hit(), which builds the same view
+ * itself:
  *
- *   portal_tramp_fill_regs()  argument registers, a copy of the stack
- *                             arguments at the offsets the host reads
- *                             (zeros past the eighth word), pc,
- *                             and the mode bits the host checks (x86_64 cs,
- *                             arm64 pstate) to tell kernel from compat calls;
+ *   portal_tramp_fill_regs()  argument registers, the caller's stack pointer
+ *                             (so stack arguments are read where the caller
+ *                             put them), pc, and the mode bits the host
+ *                             checks (x86_64 cs, arm64 pstate) to tell kernel
+ *                             from compat calls;
  *   portal_tramp_regs_ret()   the value the caller would have seen in its
  *                             return register(s) after the probe: on 32-bit,
  *                             the register pair of a 64-bit result (loff_t),
@@ -36,37 +37,30 @@
 #ifdef PORTAL_TRAMP_DIRECT
 
 /*
- * Word arguments a direct trampoline passes on: eight. On a 32-bit kernel a
- * 64-bit argument (loff_t) takes two words, and on arm and mips o32 a pad
- * word in front of it when it would start at an odd word. Eight covers every
- * callback Penguin builds: on 32-bit the widest are an MTD read/write and
- * devfs fsync (7 words with the loff_t pairs and pad); kffi's own test uses 8.
+ * Argument registers portal_tramp_common saves (regargs). The rest of a
+ * call's arguments stay on the caller's stack, and r->sp is the caller's own
+ * stack pointer at the stub (entry_sp), so the host reads them in place at
+ * the offsets the C ABI puts them, exactly as it did from a kprobe's pt_regs:
  *
- * A callback wider than eight words gets its arguments past the eighth
- * silently wrong: the trampoline never receives them, so the host reads
- * zeros from the window below instead. Penguin's kffi.callback refuses such
- * a signature; do not raise this without changing PORTAL_TRAMP_PARAMS and
- * every fill below.
- */
-#define PORTAL_TRAMP_NARGS 8
-
-/*
- * Where portal_tramp_common finds them: the first PORTAL_TRAMP_NREG in the
- * argument registers it saved (regargs), the rest on the caller's stack at
- * entry_sp[PORTAL_TRAMP_STKOFF + (n - PORTAL_TRAMP_NREG)].
+ *   x86_64        sp + 8 + 8 * (n - 6)    (sp points at the return address)
+ *   arm           sp + 4 * (n - 4)
+ *   mips o32      sp + 16 + 4 * (n - 4)   (above the a0-a3 home area)
+ *   ppc32         sp + 8 + 4 * (n - 8)
+ *   ppc64 ELFv2   sp + 96 + 8 * (n - 8)   (the parameter save area)
+ *   arm64, mips n64, riscv64, loongarch64: sp + 8 * (n - 8)
+ *
+ * There is no limit on the number of argument words: the host reads during
+ * the hypercall, while the caller's outgoing argument area is live. A host
+ * that reads more words than the caller passed reads the caller's frame.
  */
 #if defined(CONFIG_X86_64)
 #define PORTAL_TRAMP_NREG 6
-#define PORTAL_TRAMP_STKOFF 1   /* above the return address */
 #elif defined(CONFIG_ARM)
 #define PORTAL_TRAMP_NREG 4
-#define PORTAL_TRAMP_STKOFF 0
 #elif defined(CONFIG_MIPS) && BITS_PER_LONG == 32
 #define PORTAL_TRAMP_NREG 4
-#define PORTAL_TRAMP_STKOFF 4   /* above the a0-a3 home area */
 #else
 #define PORTAL_TRAMP_NREG 8
-#define PORTAL_TRAMP_STKOFF 0
 #endif
 
 /* The id from the token a stub leaves (see portal_tramp_stub.h). */
@@ -80,37 +74,6 @@
 #define PORTAL_TRAMP_TOKEN_ID(t) ((long)(t))
 #endif
 
-/*
- * The stack copy r->sp points at. PORTAL_TRAMP_STK_ARG8 is the word at which
- * the host reads argument word 8 (the first one a trampoline does not have):
- *
- *   x86_64        sp + 8 + 8 * (n - 6)    -> word 3
- *   arm           sp + 4 * (n - 4)        -> word 4
- *   mips o32      sp + 16 + 4 * (n - 4)   -> word 8
- *   ppc32         sp + 8 + 4 * (n - 8)    -> word 2
- *   ppc64 ELFv2   sp + 96 + 8 * (n - 8)   -> word 12
- *   arm64, mips n64, riscv64, loongarch64: sp + 8 * (n - 8) -> word 0
- *
- * The copy holds PORTAL_TRAMP_STK_ZERO more words after that, all zero, so a
- * read of words 8..15 gives 0 rather than stale stack or a neighbouring local.
- * Further out the host reads whatever follows in portal_tramp_hit()'s frame.
- */
-#if defined(CONFIG_X86_64)
-#define PORTAL_TRAMP_STK_ARG8 3
-#elif defined(CONFIG_ARM)
-#define PORTAL_TRAMP_STK_ARG8 4
-#elif defined(CONFIG_MIPS) && BITS_PER_LONG == 32
-#define PORTAL_TRAMP_STK_ARG8 8
-#elif defined(CONFIG_PPC) && BITS_PER_LONG == 32
-#define PORTAL_TRAMP_STK_ARG8 2
-#elif defined(CONFIG_PPC)
-#define PORTAL_TRAMP_STK_ARG8 12
-#else
-#define PORTAL_TRAMP_STK_ARG8 0
-#endif
-#define PORTAL_TRAMP_STK_ZERO 8
-#define PORTAL_TRAMP_STK_WORDS (PORTAL_TRAMP_STK_ARG8 + PORTAL_TRAMP_STK_ZERO)
-
 /* A 64-bit result on a 32-bit kernel comes back in a register pair. */
 #if BITS_PER_LONG == 32
 typedef unsigned long long portal_tramp_ret_t;
@@ -119,49 +82,41 @@ typedef unsigned long portal_tramp_ret_t;
 #endif
 
 static __always_inline void
-portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
-                       const unsigned long *a, unsigned long pc,
+portal_tramp_fill_regs(struct pt_regs *r, const unsigned long *a,
+                       const unsigned long *entry_sp, unsigned long pc,
                        unsigned long ra)
 {
+    unsigned long sp = (unsigned long)entry_sp;
+
     memset(r, 0, sizeof(*r));
-    memset(stk, 0, PORTAL_TRAMP_STK_WORDS * sizeof(*stk));
 #if defined(CONFIG_X86_64)
-    /* rdi rsi rdx rcx r8 r9; the host reads stack argument n at sp + 8 + 8n
-     * (sp points at the return address on entry). */
+    /* rdi rsi rdx rcx r8 r9 */
     r->di = a[0];
     r->si = a[1];
     r->dx = a[2];
     r->cx = a[3];
     r->r8 = a[4];
     r->r9 = a[5];
-    stk[0] = ra;
-    stk[1] = a[6];
-    stk[2] = a[7];
-    r->sp = (unsigned long)stk;
+    r->sp = sp;
     r->ip = pc;
     r->cs = __KERNEL_CS;    /* anything else reads as a 32-bit compat call */
 #elif defined(CONFIG_ARM)
-    /* r0-r3, then the stack at sp */
     r->ARM_r0 = a[0];
     r->ARM_r1 = a[1];
     r->ARM_r2 = a[2];
     r->ARM_r3 = a[3];
     r->ARM_ORIG_r0 = a[0];
-    stk[0] = a[4];
-    stk[1] = a[5];
-    stk[2] = a[6];
-    stk[3] = a[7];
-    r->ARM_sp = (unsigned long)stk;
+    r->ARM_sp = sp;
     r->ARM_lr = ra;
     r->ARM_pc = pc;
     r->ARM_cpsr = SVC_MODE;
 #elif defined(CONFIG_ARM64)
     {
         int i;
-        for (i = 0; i < PORTAL_TRAMP_NARGS; i++)
+        for (i = 0; i < PORTAL_TRAMP_NREG; i++)
             r->regs[i] = a[i];
     }
-    r->sp = (unsigned long)stk;
+    r->sp = sp;
     r->regs[30] = ra;
     r->pc = pc;
     r->pstate = PSR_MODE_EL1h;  /* nRW clear: not an AArch32 call */
@@ -169,24 +124,19 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
     {
         int i;
         /* a0-a3 are $4-$7; n64 adds a4-a7 as $8-$11 */
-        for (i = 0; i < (BITS_PER_LONG == 32 ? 4 : 8); i++)
+        for (i = 0; i < PORTAL_TRAMP_NREG; i++)
             r->regs[4 + i] = a[i];
     }
-#if BITS_PER_LONG == 32
-    /* o32: stack arguments start above the 16-byte home area of a0-a3,
-     * which the host skips (it reads argument n >= 4 at sp + 4n). */
-    memcpy(stk, a, PORTAL_TRAMP_NARGS * sizeof(*a));
-#endif
-    r->regs[29] = (unsigned long)stk;
+    r->regs[29] = sp;
     r->regs[31] = ra;
     r->cp0_epc = pc;
 #elif defined(CONFIG_PPC)
     {
         int i;
-        for (i = 0; i < PORTAL_TRAMP_NARGS; i++)
+        for (i = 0; i < PORTAL_TRAMP_NREG; i++)
             r->gpr[3 + i] = a[i];
     }
-    r->gpr[1] = (unsigned long)stk;
+    r->gpr[1] = sp;
     r->link = ra;
     r->nip = pc;
 #elif defined(CONFIG_RISCV)
@@ -198,7 +148,7 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
     r->a5 = a[5];
     r->a6 = a[6];
     r->a7 = a[7];
-    r->sp = (unsigned long)stk;
+    r->sp = sp;
     r->ra = ra;
     r->epc = pc;
     r->status = SR_SPP;
@@ -206,10 +156,10 @@ portal_tramp_fill_regs(struct pt_regs *r, unsigned long *stk,
     {
         int i;
         /* a0-a7 are $r4-$r11 */
-        for (i = 0; i < PORTAL_TRAMP_NARGS; i++)
+        for (i = 0; i < PORTAL_TRAMP_NREG; i++)
             r->regs[4 + i] = a[i];
     }
-    r->regs[3] = (unsigned long)stk;
+    r->regs[3] = sp;
     r->regs[1] = ra;
     r->csr_era = pc;
 #endif

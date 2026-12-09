@@ -46,16 +46,10 @@ portal_tramp_hit(unsigned long token, const unsigned long *regargs,
                  const unsigned long *entry_sp, unsigned long ra)
 {
     struct pt_regs regs;
-    unsigned long stk[PORTAL_TRAMP_STK_WORDS];
-    unsigned long args[PORTAL_TRAMP_NARGS];
     long id = PORTAL_TRAMP_TOKEN_ID(token);
-    int i;
 
-    for (i = 0; i < PORTAL_TRAMP_NARGS; i++)
-        args[i] = i < PORTAL_TRAMP_NREG ? regargs[i] :
-                  entry_sp[PORTAL_TRAMP_STKOFF + i - PORTAL_TRAMP_NREG];
-
-    portal_tramp_fill_regs(&regs, stk, args, (unsigned long)get_portal_tramp_fn(id), ra);
+    portal_tramp_fill_regs(&regs, regargs, entry_sp,
+                           (unsigned long)get_portal_tramp_fn(id), ra);
     /*
      * The caller's context may not sleep: a timer or network callback, a
      * spinlock holder, or a kffi call the host made from a probe handler's
