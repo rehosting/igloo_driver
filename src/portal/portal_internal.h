@@ -18,6 +18,7 @@
 #include <trace/syscall.h>
 #include <asm/syscall.h>
 #include <linux/printk.h>
+#include "portal_abi.h"
 #include "igloo_hypercall.h"
 #include "igloo.h"
 #include "syscalls_hc.h"
@@ -57,58 +58,33 @@ PORTAL_OP_LIST
 
 /*
  * Refusals and errors for the pseudofile ops (sysfs today; procfs, devfs and
- * sysctl follow the same contract). The reply is HYPER_RESP_READ_NUM with
- * header.size = (u64)(s64)-errno: success ids are positive ints, and Penguin
- * reads a value in the top 4095 of the u64 range (IS_ERR_VALUE) as -errno, the
- * same encoding handle_op_exec() uses.
- *
- * errno numbers above 34 differ between architectures (EOPNOTSUPP is 95 on
- * x86/arm and 122 on MIPS), so the wire carries asm-generic numbers: the
- * errno-base range (1..34) is the same everywhere and passes through,
- * EOPNOTSUPP and ENAMETOOLONG are translated, and anything else above 34
- * becomes EIO (the real value is printed). Meanings Penguin acts on:
- *   EOPNOTSUPP  refused by design (warn, skip)
- *   ENOTDIR     an existing file used as a dir (warn, skip)
- *   EEXIST      collides with a kernel object the portal must not replace
- *   EAGAIN      the parent does not exist yet; retry later
+ * sysctl follow the same contract). The values, and what Penguin does with
+ * each, are in portal_abi.h; the numbers are this guest's own, and Penguin
+ * reads them from the ISF.
  */
-#define PORTAL_WIRE_ENAMETOOLONG 36
-#define PORTAL_WIRE_EOPNOTSUPP   95
-#define PORTAL_WIRE_ERRNO_BASE_MAX 34
-
 static inline void portal_reply_errno(portal_region *mem_region, int err)
 {
-    long wire;
-
     if (err > 0)
         err = -err;
-    if (err == -EOPNOTSUPP) {
-        wire = -PORTAL_WIRE_EOPNOTSUPP;
-    } else if (err == -ENAMETOOLONG) {
-        wire = -PORTAL_WIRE_ENAMETOOLONG;
-    } else if (err < 0 && err >= -PORTAL_WIRE_ERRNO_BASE_MAX) {
-        wire = err;
-    } else {
+    if (err >= 0 || err < -PORTAL_MAX_ERRNO) {
         printk(KERN_INFO "igloo: portal error %d sent to the host as EIO\n", err);
-        wire = -EIO;
+        err = -PORTAL_EIO;
     }
-    mem_region->header.size = (uint64_t)(int64_t)wire;
+    mem_region->header.size = (uint64_t)(int64_t)err;
     mem_region->header.op = HYPER_RESP_READ_NUM;
 }
 
 /*
  * Version handshake for the errno contract above. A host that decodes errnos
- * sets host_abi = PORTAL_PSEUDOFILE_ABI in each pseudofile request (Penguin
- * finds the field through the driver's DWARF). A host that predates the
- * contract does not know the field and leaves it 0; it would read -errno as a
- * huge positive id, cache it as a dir id and send it back as a parent. For
- * such a host every failure goes out as HYPER_RESP_WRITE_FAIL, which it has
- * always treated as "failed", and the kernel log says once, loudly, that the
- * pair is mismatched. The refusals themselves still happen: they keep the
- * kernel safe whatever the host is.
+ * sets host_abi = PORTAL_PSEUDOFILE_ABI (portal_abi.h) in each pseudofile
+ * request (Penguin finds the field and the value through the driver's DWARF).
+ * A host that predates the contract does not know the field and leaves it 0;
+ * it would read -errno as a huge positive id, cache it as a dir id and send it
+ * back as a parent. For such a host every failure goes out as
+ * HYPER_RESP_WRITE_FAIL, which it has always treated as "failed", and the
+ * kernel log says once, loudly, that the pair is mismatched. The refusals
+ * themselves still happen: they keep the kernel safe whatever the host is.
  */
-#define PORTAL_PSEUDOFILE_ABI 1
-
 static inline void portal_reply_pseudofile_error(portal_region *mem_region, int err,
                                                  int host_abi)
 {
@@ -136,11 +112,10 @@ static inline void portal_reply_pseudofile_error(portal_region *mem_region, int 
 
 /*
  * Portal interrupts (portal.c). The host writes portal_interrupt (non-zero:
- * open a window at the next syscall); the guest raises event bits in a word
- * of its own and hands them to the host as the second argument of
- * IGLOO_HYPER_PORTAL_INTERRUPT. Bit numbers are part of the host contract.
+ * open a window at the next syscall); the guest raises event bits
+ * (enum portal_event_bit, portal_abi.h) in a word of its own and hands them
+ * to the host as the second argument of IGLOO_HYPER_PORTAL_INTERRUPT.
  */
-#define PORTAL_EVENT_NETDEV_BIT 1  /* 0x2: a netdev was registered/renamed in init_net */
-void portal_raise_event(int bit);
+void portal_raise_event(enum portal_event_bit bit);
 
 #endif /* __PORTAL_INTERNAL_H__ */
