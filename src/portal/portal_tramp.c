@@ -28,7 +28,7 @@
  * and a call runs in its caller's context instead of a probe handler's.
  *
  * All the C is shared: a trampoline costs PORTAL_TRAMP_STUB_SIZE bytes of
- * text and no unwind entry or patch site.
+ * text and no unwind entry, patch site or (unless PORTAL_TRAMP_NAMED) symbol.
  *
  * notrace: nothing should ever trace this.
  */
@@ -87,6 +87,27 @@ static void *get_portal_tramp_fn(int id)
     return portal_tramp_table[id];
 #endif
 }
+
+#if defined(PORTAL_TRAMP_DIRECT) && !PORTAL_TRAMP_NAMED
+/*
+ * The stubs have no symbols of their own (see portal_tramp_stub.h);
+ * answer kallsyms lookups of the names the C trampolines had.
+ */
+unsigned long portal_tramp_lookup_name(const char *name)
+{
+    unsigned int id;
+
+    if (strncmp(name, "portal_tramp_fn_", 16) || kstrtouint(name + 16, 16, &id) ||
+        id >= PORTAL_TRAMPOLINE_COUNT)
+        return 0;
+    return (unsigned long)get_portal_tramp_fn(id);
+}
+#else
+unsigned long portal_tramp_lookup_name(const char *name)
+{
+    return 0;
+}
+#endif
 
 static atomic_t tramp_id_counter = ATOMIC_INIT(0);
 

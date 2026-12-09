@@ -3,6 +3,7 @@
 #include <linux/kallsyms.h>
 
 #include "portal_types.h"
+#include "portal_tramp.h"
 #include "ffi_stubs_generated.h"
 
 int igloo_test_function(int a, int b, int c, int d, int e, int f, int g, int h);
@@ -116,6 +117,8 @@ void handle_op_kallsyms_lookup(portal_region *mem_region)
     igloo_pr_debug("igloo: Handling HYPER_OP_KALLSYMS_LOOKUP\n");
 
     addr = kallsyms_lookup_name((char*)PORTAL_DATA(mem_region));
+    if (!addr)
+        addr = portal_tramp_lookup_name((char*)PORTAL_DATA(mem_region));
     mem_region->header.size = addr;
     mem_region->header.op = HYPER_RESP_READ_NUM;
 }

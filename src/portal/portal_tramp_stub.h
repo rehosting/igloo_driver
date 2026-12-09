@@ -12,14 +12,18 @@
  * where one instruction can load it, or the stub's own address where that is
  * cheaper (riscv64: `jal t0`; loongarch64: `pcaddi`).
  *
- * PORTAL_TRAMP_NAMED: give each stub its own symbol, portal_tramp_fn_<hex>,
- * as the C trampolines had (Penguin's kffi test looks them up).
+ * PORTAL_TRAMP_NAMED: also give each stub its own symbol,
+ * portal_tramp_fn_<hex>, as the C trampolines had. That costs no code, but
+ * the module loader keeps every symbol for kallsyms (Elf_Sym + name + type
+ * byte, ~38-46 bytes a stub). Without it there is one symbol,
+ * portal_tramp_stubs, and handle_op_kallsyms_lookup() answers
+ * portal_tramp_fn_<hex> itself so Penguin sees no difference.
  */
 #ifndef PORTAL_TRAMP_STUB_H
 #define PORTAL_TRAMP_STUB_H
 
 #ifndef PORTAL_TRAMP_NAMED
-#define PORTAL_TRAMP_NAMED 1
+#define PORTAL_TRAMP_NAMED 0
 #endif
 
 #if defined(CONFIG_X86_64) || defined(CONFIG_ARM) || defined(CONFIG_ARM64) || \
