@@ -36,8 +36,8 @@
  *     OWNING kobject, so files go in with sysfs_add_file_to_group().
  *   - files used as a dir: -ENOTDIR.
  *
- * Refusals reach the host as -errno (portal_reply_errno(); see the contract in
- * portal_internal.h). Every failure the host can act on has its own errno, so
+ * Refusals reach the host as -errno (portal_reply_errno(); the values are in
+ * portal_abi.h). Every failure the host can act on has its own errno, so
  * "refused by design" is logged as a warning rather than an error.
  *
  * Based on igloo_driver #94 (portal-owned ktype with a .namespace op) and #110

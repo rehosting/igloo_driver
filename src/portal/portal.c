@@ -21,7 +21,7 @@
 uint64_t portal_interrupt = 0;
 static unsigned long portal_events;
 
-void portal_raise_event(int bit)
+void portal_raise_event(enum portal_event_bit bit)
 {
     set_bit(bit, &portal_events);
 }
