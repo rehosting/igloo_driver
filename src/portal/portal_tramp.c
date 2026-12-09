@@ -47,6 +47,7 @@ portal_tramp_hit(unsigned long token, const unsigned long *regargs,
 {
     struct pt_regs regs;
     long id = PORTAL_TRAMP_TOKEN_ID(token);
+    bool fault = false;
 
     portal_tramp_fill_regs(&regs, regargs, entry_sp,
                            (unsigned long)get_portal_tramp_fn(id), ra);
@@ -56,10 +57,10 @@ portal_tramp_hit(unsigned long token, const unsigned long *regargs,
      * portal call. Those take the atomic path (a reserved region page, no
      * queued host work).
      */
-    if (igloo_portal_context_atomic())
-        igloo_portal_atomic(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)&regs);
-    else
-        igloo_portal(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)&regs);
+    igloo_portal_fault(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)&regs,
+                       igloo_portal_context_atomic(), &fault);
+    if (fault)
+        portal_tramp_regs_efault(&regs);
     return portal_tramp_regs_ret(&regs);
 }
 

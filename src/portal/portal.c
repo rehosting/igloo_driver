@@ -215,7 +215,15 @@ static bool handle_post_memregion(portal_region *mem_region){
 }
 
 static int __igloo_portal(unsigned long num, unsigned long arg1,
-                          unsigned long arg2, bool atomic);
+                          unsigned long arg2, bool atomic,
+                          bool *user_write_fault);
+
+/* The write op just handled targeted user memory and failed. */
+static bool user_write_failed(const portal_region *region)
+{
+    return region->header.op == HYPER_RESP_WRITE_FAIL &&
+           !igloo_is_kernel_addr(region->header.addr);
+}
 
 /*
  * Run the host's queued work (probe and hook registrations, trampoline
@@ -234,7 +242,7 @@ void check_portal_interrupt(void){
     if (irqs_disabled() || in_interrupt())
         return;
     events = xchg(&portal_events, 0);
-    if (__igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, events, false) == -ENOMEM) {
+    if (__igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, events, false, NULL) == -ENOMEM) {
         /*
          * No region page, so no window. The host's request (portal_interrupt)
          * is still set; hand the event bits back so the next sleepable call
@@ -248,13 +256,23 @@ void check_portal_interrupt(void){
 /*
  * atomic: the caller is a kprobe, kretprobe, ftrace or fprobe handler and may
  * not sleep. Everyone else (syscall hooks, uprobes, module init) may.
+ *
+ * If @user_write_fault is not NULL, set it when the call ended with
+ * HYPER_OP_WRITE_LAST and a write to user memory in it failed (copy_to_user
+ * faulted: a read-only mapping, an unmapped address). Ending with WRITE_LAST
+ * is how the host says its user writes were the call's output (it defers them
+ * and never looks at their replies), so a trampoline reports the fault to its
+ * caller as -EFAULT, as the real fop would.
  */
 static int __igloo_portal(unsigned long num, unsigned long arg1,
-                          unsigned long arg2, bool atomic)
+                          unsigned long arg2, bool atomic,
+                          bool *user_write_fault)
 {
     unsigned long ret, page = 0;
     bool from_slot = false;
     portal_region *region;
+    bool write_failed = false;
+    int op;
     igloo_pr_debug("IGLOO: igloo_portal entry num=%lu arg1=%lx arg2=%lx\n", num, arg1, arg2);
 
     /*
@@ -320,10 +338,15 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
     for (;;) {
         // Make the hypercall to get the next operation from the hypervisor
         ret = igloo_hypercall4(num, arg1, arg2, (unsigned long) region, region->header.op);
+        op = region->header.op;
         // if no responses -> break
         if (!handle_post_memregion(region)) {
+            if (op == HYPER_OP_WRITE_LAST && user_write_fault)
+                *user_write_fault = write_failed || user_write_failed(region);
             break;
         }
+        if (op == HYPER_OP_WRITE && user_write_failed(region))
+            write_failed = true;
     }
 
     igloo_pr_debug("IGLOO: igloo_portal exit ret=%lu\n", ret);
@@ -357,12 +380,19 @@ bool igloo_portal_context_atomic(void)
 
 int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
 {
-    return __igloo_portal(num, arg1, arg2, false);
+    return __igloo_portal(num, arg1, arg2, false, NULL);
 }
 
 int igloo_portal_atomic(unsigned long num, unsigned long arg1, unsigned long arg2)
 {
-    return __igloo_portal(num, arg1, arg2, true);
+    return __igloo_portal(num, arg1, arg2, true, NULL);
+}
+
+/* igloo_portal (or igloo_portal_atomic), reporting a user-memory output fault. */
+int igloo_portal_fault(unsigned long num, unsigned long arg1, unsigned long arg2,
+                       bool atomic, bool *user_write_fault)
+{
+    return __igloo_portal(num, arg1, arg2, atomic, user_write_fault);
 }
 
 
