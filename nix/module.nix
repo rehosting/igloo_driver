@@ -25,10 +25,12 @@
 # store path, not a silent runtime failure.
 { pkgs, kernelsmith }:
 
-{ kernel, src, version, target }:
+# testKnobs: build with IGLOO_TEST_KNOBS=1, which adds test-only module
+# parameters that force the portal's fallback paths. Never for releases.
+{ kernel, src, version, target, testKnobs ? false }:
 
 kernelsmith.buildModule {
-  name = "igloo-${version}-${target}";
+  name = "igloo-${version}-${target}${pkgs.lib.optionalString testKnobs "-test-knobs"}";
   inherit version src kernel;
 
   # src/Makefile is not a bare `obj-m :=` file. Its default target generates two
@@ -38,6 +40,8 @@ kernelsmith.buildModule {
   entry = "wrapper";
 
   nativeBuildInputs = [ pkgs.python3 ];
+
+  makeVars = pkgs.lib.optionalAttrs testKnobs { IGLOO_TEST_KNOBS = "1"; };
 
   # The kbuild Makefile lives in src/; everything it references is relative to
   # it ($(src)/portal, $(src)/../scripts), so the whole repo is the source and

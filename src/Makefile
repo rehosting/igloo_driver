@@ -3,6 +3,13 @@ src ?= $(PWD)
 
 obj-m := igloo.o
 
+# Test-only module parameters that force the portal's fallback paths (see
+# portal/portal.c). Off unless the build passes IGLOO_TEST_KNOBS=1, which only
+# the flake's kernels-test-knobs output does.
+ifeq ($(IGLOO_TEST_KNOBS),1)
+EXTRA_CFLAGS += -DIGLOO_TEST_KNOBS
+endif
+
 # EXTRA_LDFLAGS += --print-map
 
 # OLD (problematic on older kernels):
