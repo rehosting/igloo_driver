@@ -15,6 +15,8 @@
 #include <linux/ptrace.h>
 #include <linux/fcntl.h>     // For AT_FDCWD
 #include <linux/fs_struct.h> // For task->fs and fs_struct layout
+#include <linux/cred.h>      // __task_cred
+#include <linux/rcupdate.h>
 
 /* Compat helper for file inode access (changed ~5.15) */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
@@ -176,11 +178,24 @@ void handle_op_osi_proc(portal_region *mem_region)
     }
     proc->start_time = (task->start_time);
     proc->pid = (task->pid);
-    proc->ppid = (task->real_parent ? task->real_parent->pid : 0);
-    proc->uid = (task->cred->uid.val);
-    proc->gid = (task->cred->gid.val);
-    proc->euid = (task->cred->euid.val);
-    proc->egid = (task->cred->egid.val);
+    /*
+     * Our task reference keeps the task itself alive, but not its parent or
+     * its creds: real_parent can be reparented and freed, and creds can be
+     * replaced by commit_creds() (setuid, exec), both RCU-freed. Read them
+     * under rcu_read_lock(), and only trust real_parent while the task is
+     * still hashed (pid_alive), as fs/proc does.
+     */
+    rcu_read_lock();
+    {
+        const struct cred *cred = __task_cred(task);
+
+        proc->ppid = pid_alive(task) ? rcu_dereference(task->real_parent)->pid : 0;
+        proc->uid = (cred->uid.val);
+        proc->gid = (cred->gid.val);
+        proc->euid = (cred->euid.val);
+        proc->egid = (cred->egid.val);
+    }
+    rcu_read_unlock();
 
     // Put name after the struct
     proc->name_offset = (sizeof(struct osi_proc));
