@@ -5,6 +5,7 @@
 #include <linux/version.h>
 #include <linux/workqueue.h>
 #include <linux/sched.h>
+#include <linux/moduleparam.h>
 
 // Helper macro for kprobe debug logs (using the designated kprobe module)
 #define kprobe_debug(fmt, ...) igloo_debug_kprobe(fmt, ##__VA_ARGS__)
@@ -41,6 +42,24 @@ static atomic_t kprobe_id_counter = ATOMIC_INIT(0);
 // Global atomic counter for kprobe sequence numbers
 static atomic64_t kprobe_sequence_counter = ATOMIC64_INIT(0);
 
+/*
+ * maxactive for portal kretprobes: how many tasks can be inside the probed
+ * function at once and still have their return reported. Left at 0, the
+ * kernel picks num_possible_cpus() (4.10 without CONFIG_PREEMPT) or
+ * max(10, 2 * num_possible_cpus()), and an instance is taken at function
+ * entry for every task, before the comm/pid filter runs. So with one CPU on
+ * 4.10, one task sleeping in the function (a blocked FIFO open in
+ * do_filp_open) made the probe miss every other return. Read at
+ * registration; changing it affects probes registered afterwards.
+ */
+#define PORTAL_KRETPROBE_MAXACTIVE_MAX 4096 /* as kprobe_events allows */
+static unsigned int portal_kretprobe_maxactive = 64;
+module_param(portal_kretprobe_maxactive, uint, 0644);
+MODULE_PARM_DESC(portal_kretprobe_maxactive, "tasks that can be inside a portal kretprobe's function at once (1-4096); for probes registered afterwards");
+
+// nmissed of portal kretprobes that have been unregistered
+static atomic_long_t kretprobe_missed_retired = ATOMIC_LONG_INIT(0);
+
 // Reuse the SAME portal_event layout as portal_uprobe.c — the host reads type
 // "portal_event" from DWARF; both definitions must be byte-for-byte identical.
 struct portal_event {
@@ -50,6 +69,34 @@ struct portal_event {
     pid_t tid;  // Thread ID
     pid_t tgid; // Thread Group ID (Process ID)
 };
+
+static unsigned long portal_kprobe_missed(struct portal_kprobe *pk)
+{
+    // Returns lost for want of a free instance, plus hits skipped because
+    // another kprobe was running on that CPU. Both stay 0 for entry-only probes.
+    return (unsigned long)READ_ONCE(pk->rp.nmissed) +
+           (unsigned long)READ_ONCE(pk->rp.kp.nmissed);
+}
+
+static int portal_kretprobe_missed_get(char *buffer, const struct kernel_param *kp)
+{
+    struct portal_kprobe *pk;
+    unsigned long total = atomic_long_read(&kretprobe_missed_retired);
+    int bkt;
+
+    spin_lock(&kprobe_lock);
+    hash_for_each(kprobe_table, bkt, pk, hlist)
+        total += portal_kprobe_missed(pk);
+    spin_unlock(&kprobe_lock);
+
+    return sprintf(buffer, "%lu\n", total);
+}
+
+static const struct kernel_param_ops portal_kretprobe_missed_ops = {
+    .get = portal_kretprobe_missed_get,
+};
+module_param_cb(portal_kretprobe_missed, &portal_kretprobe_missed_ops, NULL, 0444);
+MODULE_PARM_DESC(portal_kretprobe_missed, "returns portal kretprobes missed (no free instance, or another kprobe running), all probes since boot");
 
 static void do_hyp_kprobe(bool is_enter, uint64_t id, struct pt_regs *regs) {
     // Set the sequence number atomically
@@ -245,7 +292,8 @@ void handle_op_register_kprobe(portal_region *mem_region)
     if (want_return) {
         pk->rp.kp.symbol_name = pk->symbol;
         pk->rp.handler = portal_kretprobe_handler;
-        pk->rp.maxactive = 0;
+        pk->rp.maxactive = clamp_t(unsigned int, READ_ONCE(portal_kretprobe_maxactive),
+                                   1, PORTAL_KRETPROBE_MAXACTIVE_MAX);
         ret = register_kretprobe(&pk->rp);
         if (ret < 0) {
             kprobe_debug("igloo: Failed to register kretprobe: %d\n", ret);
@@ -300,6 +348,7 @@ void handle_op_unregister_kprobe(portal_region *mem_region)
         if (curr->id == id) {
             pk = curr;
             hash_del(&curr->hlist); // Remove immediately while locked
+            atomic_long_add(portal_kprobe_missed(curr), &kretprobe_missed_retired);
             break;
         }
     }
