@@ -40,7 +40,15 @@ void handle_op_read_file(portal_region *mem_region)
         if (n < 0) {
             igloo_pr_debug("igloo: kernel_read failed for '%s', error=%zd\n", path, n);
         } else if (n == 0) {
+            /* End of file is a successful read of nothing, not a failure:
+             * READ_FAIL here made every whole-file read end in a failure
+             * and an empty file indistinguishable from an unreadable one. */
             igloo_pr_debug("igloo: End of file reached for '%s' at offset %llu\n", path, (unsigned long long)(pos));
+            PORTAL_DATA(mem_region)[0] = '\0';
+            mem_region->header.size = 0;
+            mem_region->header.op = HYPER_RESP_READ_OK;
+            filp_close(f, NULL);
+            return;
         } else {
             PORTAL_DATA(mem_region)[n] = '\0';  // Null-terminate the data
             mem_region->header.size = n;
