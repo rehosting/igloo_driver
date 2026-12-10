@@ -381,10 +381,53 @@ void handle_op_osi_proc_all(portal_region *mem_region)
     mem_region->header.op = (HYPER_RESP_READ_OK);
 }
 
+/*
+ * Take a reference on mm->exe_file. The caller holds an mm_users reference.
+ *
+ * Without a file reference, mm->exe_file can be swapped by
+ * prctl(PR_SET_MM_EXE_FILE / PR_SET_MM_MAP) and the old file fput() while we
+ * are still in d_path() on it.
+ *
+ * This is get_mm_exe_file(), which is only exported before 5.15. It does not
+ * rely on the mmap lock: from 5.15 to 6.5 replace_mm_exe_file() swaps the
+ * pointer locklessly and fput()s the old file under mmap_read_lock(), which
+ * a reader holding mmap_read_lock() does not exclude. Instead, take the
+ * reference under RCU and only if f_count is still nonzero, as the kernel's
+ * own get_mm_exe_file() does in each era:
+ *   >= 6.7:  get_file_rcu(&ptr) (files are SLAB_TYPESAFE_BY_RCU; it rechecks
+ *            the pointer after taking the reference). EXPORT_SYMBOL_GPL.
+ *   < 6.7:   get_file_rcu(file) is a fs.h macro
+ *            (atomic_long_inc_not_zero(&file->f_count)); files are freed
+ *            after an RCU grace period.
+ */
+static struct file *portal_get_mm_exe_file(struct mm_struct *mm)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+    struct file *exe_file;
+
+    rcu_read_lock();
+    exe_file = get_file_rcu(&mm->exe_file);
+    rcu_read_unlock();
+    return exe_file;
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+    struct file *exe_file;
+
+    rcu_read_lock();
+    exe_file = rcu_dereference(mm->exe_file);
+    if (exe_file && !get_file_rcu(exe_file))
+        exe_file = NULL;
+    rcu_read_unlock();
+    return exe_file;
+#else
+    return get_mm_exe_file(mm);
+#endif
+}
+
 void handle_op_osi_proc_exe(portal_region *mem_region)
 {
     struct task_struct *task;
     struct mm_struct *mm = NULL;
+    struct file *exe_file = NULL;
     char *data_buf = PORTAL_DATA(mem_region);
     char *path;
     size_t pathlen = 0;
@@ -402,14 +445,16 @@ void handle_op_osi_proc_exe(portal_region *mem_region)
     igloo_debug_osi("igloo: Handling HYPER_OP_OSI_PROC_EXE for PID %d\n", task->pid);
 
     mm = get_task_mm(task);
-    if(mm && mm->exe_file) {
+    if (mm)
+        exe_file = portal_get_mm_exe_file(mm);
+    if (exe_file) {
         char *path_buf = kmalloc(CHUNK_SIZE, GFP_KERNEL);
         if (!path_buf) {
             igloo_debug_osi("igloo: Failed to allocate memory for path buffer!\n");
             mem_region->header.op = (HYPER_RESP_READ_FAIL);
             goto cleanup;
         }
-        path = d_path(&mm->exe_file->f_path, path_buf, CHUNK_SIZE);
+        path = d_path(&exe_file->f_path, path_buf, CHUNK_SIZE);
         if (!IS_ERR(path)) {
             strncpy(data_buf, path, CHUNK_SIZE-1);
             data_buf[CHUNK_SIZE-1] = '\0';
@@ -430,6 +475,7 @@ void handle_op_osi_proc_exe(portal_region *mem_region)
     mem_region->header.size = pathlen;
 
 cleanup:
+    if (exe_file) fput(exe_file);
     if (mm) mmput(mm);
     if (task) put_task_struct(task);
 }
