@@ -1137,6 +1137,9 @@ void handle_op_read_fds(portal_region *mem_region)
                     // Not enough space for this entry's name
                     mem_region->header.addr = (i);
                     igloo_debug_osi("igloo: Not enough space for fd %d path, will continue from here next time\n", i);
+                    kfree(path_buf);
+                    path_buf = NULL;
+                    fput(file);
                     break;
                 }
             }
