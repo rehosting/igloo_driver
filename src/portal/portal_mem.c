@@ -141,6 +141,48 @@ struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_current
     return mm;
 }
 
+/*
+ * copy_{to,from}_user for a portal op. A portal call can come from a probe
+ * handler (the kprobes API, kretprobes, the exit and signal hooks, a
+ * trampoline that fell back to a kprobe), where IRQs are off or preemption
+ * is disabled. A user access that needs a page fault there must fail, not be
+ * serviced: with preempt counting the kernel already refuses the fault, but
+ * without it (PREEMPT_NONE, e.g. armel 4.10) the fault handler runs and can
+ * sleep with IRQs off, e.g. ext4_page_mkwrite on a shared file page hits
+ * BUG_ON(irqs_disabled()). With page faults disabled the copy returns the
+ * bytes it could not copy and the host gets WRITE_FAIL / READ_PARTIAL.
+ */
+static bool portal_user_fault_ok(void)
+{
+    return !irqs_disabled() && !in_atomic();
+}
+
+static unsigned long portal_copy_to_user(void __user *to, const void *from,
+                                         unsigned long n)
+{
+    unsigned long left;
+
+    if (portal_user_fault_ok())
+        return copy_to_user(to, from, n);
+    pagefault_disable();
+    left = copy_to_user(to, from, n);
+    pagefault_enable();
+    return left;
+}
+
+static unsigned long portal_copy_from_user(void *to, const void __user *from,
+                                           unsigned long n)
+{
+    unsigned long left;
+
+    if (portal_user_fault_ok())
+        return copy_from_user(to, from, n);
+    pagefault_disable();
+    left = copy_from_user(to, from, n);
+    pagefault_enable();
+    return left;
+}
+
 void handle_op_read(portal_region *mem_region)
 {
     int resp;
@@ -171,7 +213,7 @@ void handle_op_read(portal_region *mem_region)
         }
     } else {
         // Handle user memory - use copy_from_user
-        resp = copy_from_user(
+        resp = portal_copy_from_user(
             (void*)PORTAL_DATA(mem_region),
             (const void __user *)(uintptr_t)addr,
             size);
@@ -222,7 +264,7 @@ void handle_op_write(portal_region *mem_region)
         }
     } else {
         // Handle user memory writes - use copy_to_user
-        resp = copy_to_user(
+        resp = portal_copy_to_user(
             (void __user *)(uintptr_t)addr,
             PORTAL_DATA(mem_region),
             size);
