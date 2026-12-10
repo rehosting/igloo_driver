@@ -50,4 +50,5 @@
     X(vfs_open, VFS_OPEN) \
     X(vfs_read, VFS_READ) \
     X(vfs_close, VFS_CLOSE) \
-    X(write_last, WRITE_LAST)
+    X(write_last, WRITE_LAST) \
+    X(read_procargv, READ_PROCARGV)

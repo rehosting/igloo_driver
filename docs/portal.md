@@ -108,7 +108,8 @@ reads (see {doc}`api/portal_api`).
 | `osi_proc_handles` | Enumerate live processes as lightweight handles. |
 | `osi_mappings` | The process's memory mappings (`struct osi_module` list). |
 | `osi_proc_exe` | The process's executable path. |
-| `read_procargs` | The process's `argv`. |
+| `read_procargs` | The process's `argv`, NUL separators flattened to spaces and capped at one chunk. Kept for older hosts. |
+| `read_procargv` | The process's `argv` block verbatim, NULs kept, read in chunks from the byte offset in `header.addr`. A short reply ends the block. |
 | `read_procenv` | The process's `environ`. |
 | `read_fds` | The process's open file descriptors. |
 

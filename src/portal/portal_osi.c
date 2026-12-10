@@ -693,6 +693,89 @@ fail:
     igloo_debug_osi("igloo: procargs failure, returning '%s'\n", PORTAL_DATA(mem_region));
 }
 
+/*
+ * HYPER_OP_READ_PROCARGV: the argv block exactly as the kernel laid it out.
+ *
+ * READ_PROCARGS above rewrites the NUL separators to spaces and caps the read
+ * at one chunk, so the host can recover neither the argument boundaries nor
+ * whether anything was cut off. This op does neither:
+ *
+ *   request:  header.pid  = target (CURRENT_PID_NUM for current)
+ *             header.addr = byte offset into [arg_start, arg_end)
+ *   reply:    READ_OK, header.size = bytes copied, at most CHUNK_SIZE.
+ *             The bytes are verbatim, NULs included. A reply shorter than
+ *             CHUNK_SIZE is the end of the block; a full one means "ask again
+ *             at offset + size". An offset equal to the block length gets an
+ *             empty READ_OK, so the host never has to know the length.
+ *             READ_FAIL for no mm, an empty block, an offset past the end,
+ *             or a fault.
+ *
+ * READ_PROCARGS is left as it was, so a host that predates this op sees no
+ * change. A host detects this op by its presence in the ISF's HYPER_OP enum.
+ */
+void handle_op_read_procargv(portal_region *mem_region)
+{
+    bool is_current = false;
+    struct mm_struct *mm = get_target_task_mm(mem_region, &is_current);
+    char *buf = PORTAL_DATA(mem_region);
+    unsigned long offset = mem_region->header.addr;
+    unsigned long arg_start, arg_end, total, src;
+    size_t len;
+
+    if (!mm || !mm->arg_start || mm->arg_end <= mm->arg_start) {
+        igloo_debug_osi("igloo: procargv: no argv area (pid=%llu)\n",
+                        (unsigned long long)mem_region->header.pid);
+        goto fail;
+    }
+
+    arg_start = mm->arg_start;
+    arg_end = mm->arg_end;
+    total = arg_end - arg_start;
+    if (offset > total) {
+        igloo_debug_osi("igloo: procargv: offset %lu past end %lu\n", offset, total);
+        goto fail;
+    }
+
+    src = arg_start + offset;
+    len = min_t(size_t, total - offset, CHUNK_SIZE);
+
+    if (len) {
+        if (!is_current) {
+            if (access_remote_vm(mm, src, buf, len, FOLL_FORCE) != len) {
+                igloo_debug_osi("igloo: procargv: access_remote_vm failed at %#lx (len %zu)\n",
+                                src, len);
+                goto fail;
+            }
+        } else {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4,11,0)
+            #ifndef VERIFY_READ
+            #define VERIFY_READ 0
+            #endif
+            if (!access_ok(VERIFY_READ, (void __user *)src, len) ||
+#else
+            if (!access_ok((void __user *)src, len) ||
+#endif
+                copy_from_user(buf, (const void __user *)src, len)) {
+                igloo_debug_osi("igloo: procargv: copy_from_user failed at %#lx (len %zu)\n",
+                                src, len);
+                goto fail;
+            }
+        }
+    }
+
+    mem_region->header.size = len;
+    mem_region->header.op = HYPER_RESP_READ_OK;
+    igloo_debug_osi("igloo: procargv: offset %lu, %zu of %lu bytes\n", offset, len, total);
+    mmput(mm);
+    return;
+
+fail:
+    if (mm)
+        mmput(mm);
+    mem_region->header.size = 0;
+    mem_region->header.op = HYPER_RESP_READ_FAIL;
+}
+
 void handle_op_read_procenv(portal_region *mem_region)
 {
     bool is_current = false;
