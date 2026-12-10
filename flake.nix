@@ -101,11 +101,12 @@
 
       # Per cell: the unstripped module, the ISF taken from it, and the
       # stripped copy that ships.
-      cells = map
+      mkCells = testKnobs: map
         (c:
           let
             module = mkModule {
               inherit (c) kernel version target;
+              inherit testKnobs;
               src = self;
             };
           in
@@ -115,6 +116,7 @@
             ko = artifacts.stripped { inherit module; inherit (c) kernel version target; };
           })
         kernelCells;
+      cells = mkCells false;
 
       cellName = c: "${c.version}-${c.target}";
 
@@ -134,7 +136,12 @@
           (lib.nameValuePair "kernels-${cellName c}"
             (releaseLib.tree { linuxBuilder = linux-builder; cells = [ c ]; }))
         ])
-        cells);
+        cells)
+      # kernels-test-knobs-<cell>: one cell of kernels-test-knobs (below).
+      // lib.listToAttrs (map
+        (c: lib.nameValuePair "kernels-test-knobs-${cellName c}"
+          (releaseLib.tree { linuxBuilder = linux-builder; cells = [ c ]; }))
+        (mkCells true));
 
     in
     {
@@ -156,6 +163,15 @@
         kernels = releaseLib.tree {
           linuxBuilder = linux-builder;
           inherit cells;
+        };
+
+        # The same tree built with IGLOO_TEST_KNOBS=1: test-only module
+        # parameters that force the portal's fallback paths (see
+        # src/portal/portal.c). For tests only; never released. One cell:
+        # kernels-test-knobs-<cell>.
+        kernels-test-knobs = releaseLib.tree {
+          linuxBuilder = linux-builder;
+          cells = mkCells true;
         };
 
         # Every module's ELF class, byte order and machine must match what its

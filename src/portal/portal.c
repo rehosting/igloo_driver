@@ -48,27 +48,121 @@ static struct notifier_block portal_netdev_nb = {
 };
 
 /*
- * Portal calls that never reached the host because the region page could not
- * be allocated. The host gets no hypercall for these, so this counter (and the
- * ratelimited warning) is the only record. Read it from
- * /sys/module/igloo/parameters/portal_dropped.
+ * Every portal call needs a region page: the buffer the host sends portal ops
+ * through (memory reads, osi, kffi calls) while the guest waits. The event's
+ * payload is passed by pointer in arg1/arg2.
+ *
+ * A call from a probe handler (kprobe, kretprobe, ftrace, fprobe) can't sleep.
+ * It takes its page from the first of these that works:
+ *
+ *   1. a per-CPU reserved slot, indexed by how deeply portal calls are nested
+ *      on this CPU (a probe, then an interrupt that hits another probe, ...);
+ *   2. GFP_ATOMIC, if this CPU's slots are all in use.
+ *
+ * Calls that may sleep allocate with GFP_KERNEL. If no page can be had, the
+ * call is dropped: no hypercall is made, so the host never sees the event.
+ * portal_dropped counts these and a ratelimited warning names each call;
+ * nothing else records them.
  */
-static atomic_long_t portal_dropped = ATOMIC_LONG_INIT(0);
+#define PORTAL_SLOTS 4
 
-static int portal_dropped_get(char *buffer, const struct kernel_param *kp)
+struct portal_cpu_slots {
+    unsigned long page[PORTAL_SLOTS];
+    unsigned int depth;
+};
+static DEFINE_PER_CPU(struct portal_cpu_slots, portal_slots);
+
+static atomic_long_t portal_dropped = ATOMIC_LONG_INIT(0);
+static atomic_long_t portal_slot_overflow = ATOMIC_LONG_INIT(0);
+static unsigned long portal_max_depth;
+static unsigned long portal_reserve_pages;
+
+static int portal_counter_get(char *buffer, const struct kernel_param *kp)
 {
-    unsigned long v = atomic_long_read(&portal_dropped);
+    unsigned long v = atomic_long_read((atomic_long_t *)kp->arg);
     struct kernel_param p = *kp;
 
     p.arg = &v;
     return param_get_ulong(buffer, &p);
 }
 
-static const struct kernel_param_ops portal_dropped_ops = {
-    .get = portal_dropped_get,
+static const struct kernel_param_ops portal_counter_ops = {
+    .get = portal_counter_get,
 };
-module_param_cb(portal_dropped, &portal_dropped_ops, NULL, 0444);
-MODULE_PARM_DESC(portal_dropped, "portal calls dropped because the region page could not be allocated");
+module_param_cb(portal_dropped, &portal_counter_ops, &portal_dropped, 0444);
+MODULE_PARM_DESC(portal_dropped, "portal calls dropped because no region page could be had");
+module_param_cb(portal_slot_overflow, &portal_counter_ops, &portal_slot_overflow, 0444);
+MODULE_PARM_DESC(portal_slot_overflow, "atomic portal calls that found every per-CPU slot in use and fell back to GFP_ATOMIC");
+module_param(portal_max_depth, ulong, 0444);
+MODULE_PARM_DESC(portal_max_depth, "deepest nesting of atomic portal calls seen on one CPU");
+module_param(portal_reserve_pages, ulong, 0444);
+MODULE_PARM_DESC(portal_reserve_pages, "region pages reserved for atomic portal calls, all CPUs");
+
+/*
+ * Test-only knobs that force the fallbacks, so tests can show where events go:
+ * shrink the usable slots, and make the GFP_ATOMIC fallback fail. They exist
+ * only in builds made with IGLOO_TEST_KNOBS=1 (the flake's kernels-test-knobs
+ * outputs). Release builds use the constants.
+ */
+#ifdef IGLOO_TEST_KNOBS
+static unsigned int portal_atomic_slots = PORTAL_SLOTS;
+module_param(portal_atomic_slots, uint, 0644);
+MODULE_PARM_DESC(portal_atomic_slots, "test only: per-CPU slots atomic calls may use (0-4)");
+static bool portal_fail_atomic_alloc;
+module_param(portal_fail_atomic_alloc, bool, 0644);
+MODULE_PARM_DESC(portal_fail_atomic_alloc, "test only: make the GFP_ATOMIC fallback fail");
+#define portal_usable_slots() min_t(unsigned int, READ_ONCE(portal_atomic_slots), PORTAL_SLOTS)
+#define portal_atomic_alloc_fails() READ_ONCE(portal_fail_atomic_alloc)
+#else
+#define portal_usable_slots() PORTAL_SLOTS
+#define portal_atomic_alloc_fails() false
+#endif
+
+static void portal_slots_init(void)
+{
+    int cpu, i;
+
+    for_each_possible_cpu(cpu) {
+        struct portal_cpu_slots *slots = per_cpu_ptr(&portal_slots, cpu);
+
+        for (i = 0; i < PORTAL_SLOTS; i++) {
+            slots->page[i] = __get_free_page(GFP_KERNEL);
+            if (slots->page[i])
+                portal_reserve_pages++;
+        }
+    }
+}
+
+/* High-water mark; only written when a deeper nesting is seen. */
+static void portal_note_depth(unsigned long depth)
+{
+    unsigned long old = READ_ONCE(portal_max_depth), prev;
+
+    while (depth > old) {
+        prev = cmpxchg(&portal_max_depth, old, depth);
+        if (prev == old)
+            break;
+        old = prev;
+    }
+}
+
+static const char *portal_call_name(unsigned long num)
+{
+    switch (num) {
+    case IGLOO_HYP_KPROBE_ENTER:    return "kprobe_enter";
+    case IGLOO_HYP_KPROBE_RETURN:   return "kprobe_return";
+    case IGLOO_HYP_SIGNAL_DELIVER:  return "signal_deliver";
+    case IGLOO_HYP_PROC_EXIT:       return "proc_exit";
+    case IGLOO_HYP_TRAMP_HIT:       return "tramp_hit";
+    case IGLOO_HYP_SYSCALL_ENTER:   return "syscall_enter";
+    case IGLOO_HYP_SYSCALL_RETURN:  return "syscall_return";
+    case IGLOO_HYP_UPROBE_ENTER:    return "uprobe_enter";
+    case IGLOO_HYP_UPROBE_RETURN:   return "uprobe_return";
+    case IGLOO_HYPER_PORTAL_INTERRUPT: return "portal_interrupt";
+    case IGLOO_INIT_MODULE:         return "init_module";
+    default:                        return "unknown";
+    }
+}
 
 // Operation handler table
 static const portal_op_handler op_handlers[] = {
@@ -121,7 +215,7 @@ static bool handle_post_memregion(portal_region *mem_region){
 }
 
 static int __igloo_portal(unsigned long num, unsigned long arg1,
-                          unsigned long arg2, gfp_t gfp);
+                          unsigned long arg2, bool atomic);
 
 /*
  * Run the host's queued work (probe and hook registrations, trampoline
@@ -130,7 +224,7 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
  * only for calls that may sleep.
  */
 void check_portal_interrupt(void){
-    unsigned long events;
+    unsigned long events, bit;
 
     if (likely(READ_ONCE(portal_interrupt) == 0 && READ_ONCE(portal_events) == 0))
         return;
@@ -140,48 +234,85 @@ void check_portal_interrupt(void){
     if (irqs_disabled() || in_interrupt())
         return;
     events = xchg(&portal_events, 0);
-    __igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, events, GFP_KERNEL);
+    if (__igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, events, false) == -ENOMEM) {
+        /*
+         * No region page, so no window. The host's request (portal_interrupt)
+         * is still set; hand the event bits back so the next sleepable call
+         * opens the window with them.
+         */
+        for_each_set_bit(bit, &events, BITS_PER_LONG)
+            set_bit(bit, &portal_events);
+    }
 }
 
 /*
- * gfp is for the region page. Callers in kprobe, kretprobe, ftrace and fprobe
- * handlers run with preemption (and on some arches interrupts) disabled, so
- * they come in through igloo_portal_atomic() and the page is GFP_ATOMIC.
- * Everyone else (syscall hooks, uprobes, module init) may sleep.
+ * atomic: the caller is a kprobe, kretprobe, ftrace or fprobe handler and may
+ * not sleep. Everyone else (syscall hooks, uprobes, module init) may.
  */
 static int __igloo_portal(unsigned long num, unsigned long arg1,
-                          unsigned long arg2, gfp_t gfp)
+                          unsigned long arg2, bool atomic)
 {
-    unsigned long ret, page;
+    unsigned long ret, page = 0;
+    bool from_slot = false;
     portal_region *region;
     igloo_pr_debug("IGLOO: igloo_portal entry num=%lu arg1=%lx arg2=%lx\n", num, arg1, arg2);
-    
+
     /*
      * Atomic calls leave the queued work for the next sleepable call (every
      * syscall hook entry and return checks), instead of running it from a
      * probe handler.
      */
-    if (num != IGLOO_HYPER_PORTAL_INTERRUPT && gfpflags_allow_blocking(gfp)){
+    if (num != IGLOO_HYPER_PORTAL_INTERRUPT && !atomic){
         check_portal_interrupt();
     }
 
-    /*
-     * __GFP_NOWARN: a failed atomic allocation would otherwise dump a stack
-     * from inside a probe handler. The counter and warning below replace it.
-     */
-    page = __get_free_page(gfp | __GFP_NOWARN);
+    if (atomic) {
+        struct portal_cpu_slots *slots;
+        unsigned int d;
+
+        /*
+         * Pin the CPU for the whole call (probe handlers already run with
+         * preemption off). The depth counter is bumped with a per-CPU op that
+         * is safe against interrupts, so a nested call on this CPU always
+         * gets a different slot, and calls unwind in order.
+         */
+        preempt_disable();
+        d = this_cpu_inc_return(portal_slots.depth) - 1;
+        slots = this_cpu_ptr(&portal_slots);
+        if (unlikely(d + 1 > READ_ONCE(portal_max_depth)))
+            portal_note_depth(d + 1);
+        if (d < portal_usable_slots() && slots->page[d]) {
+            page = slots->page[d];
+            from_slot = true;
+        } else {
+            atomic_long_inc(&portal_slot_overflow);
+            /* __GFP_NOWARN: the counter and warning below replace the
+             * allocator's stack dump, which would come from a probe handler. */
+            if (!portal_atomic_alloc_fails())
+                page = __get_free_page(GFP_ATOMIC | __GFP_NOWARN);
+        }
+    } else {
+        page = __get_free_page(GFP_KERNEL | __GFP_NOWARN);
+    }
     region = (portal_region *)page;
 
-    // Debug: log allocation
-    igloo_pr_debug("igloo: Allocated portal_region at %p in igloo_portal\n", region);
-
-    // Check if memory allocation failed
     if (!region) {
-        long n = atomic_long_inc_return(&portal_dropped);
+        if (num == IGLOO_HYPER_PORTAL_INTERRUPT) {
+            /*
+             * Not an event: the host's queued work stays queued and the next
+             * sleepable call retries it (check_portal_interrupt()).
+             */
+            pr_warn_ratelimited("igloo: portal window deferred: no memory for the region page\n");
+        } else {
+            long n = atomic_long_inc_return(&portal_dropped);
 
-        pr_err_ratelimited("igloo: portal call %lu dropped: no memory for the region page (%ld dropped so far)\n",
-                           num, n);
-        return -ENOMEM;
+            pr_err_ratelimited("igloo: portal call %s (%#lx) dropped: no region page (%s); %ld dropped so far\n",
+                               portal_call_name(num), num,
+                               atomic ? "per-CPU slots in use, GFP_ATOMIC failed" : "GFP_KERNEL failed",
+                               n);
+        }
+        ret = -ENOMEM;
+        goto out;
     }
     // Zero only the region_header
     memset(&region->header, 0, sizeof(region_header));
@@ -195,29 +326,31 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
         }
     }
 
-    igloo_pr_debug("portal call exit: ret=%lu\n", ret);
     igloo_pr_debug("IGLOO: igloo_portal exit ret=%lu\n", ret);
-
-    // Free the allocated memory before returning
-    igloo_pr_debug("igloo: Freeing portal_region at %p in igloo_portal\n", region);
-    free_page(page);
-
+    if (!from_slot)
+        free_page(page);
+out:
+    if (atomic) {
+        this_cpu_dec(portal_slots.depth);
+        preempt_enable();
+    }
     return ret;
 }
 
 int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
 {
-    return __igloo_portal(num, arg1, arg2, GFP_KERNEL);
+    return __igloo_portal(num, arg1, arg2, false);
 }
 
 int igloo_portal_atomic(unsigned long num, unsigned long arg1, unsigned long arg2)
 {
-    return __igloo_portal(num, arg1, arg2, GFP_ATOMIC);
+    return __igloo_portal(num, arg1, arg2, true);
 }
 
 
 int igloo_portal_init(void)
 {
+    portal_slots_init();
     igloo_hypercall2(IGLOO_HYPER_REGISTER_MEM_REGION, (unsigned long) PAGE_SIZE - sizeof(region_header), 0);
     igloo_hypercall2(IGLOO_HYPER_ENABLE_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, 0);
     igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, 1, 0);
