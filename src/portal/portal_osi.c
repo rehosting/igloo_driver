@@ -890,17 +890,21 @@ void handle_op_read_fds(portal_region *mem_region)
         header->result_count = 0;
         header->total_count = 0;
 
+        /*
+         * task->fs is cleared and freed by exit_fs() under task_lock(), so
+         * it must be read and its pwd pinned under task_lock() too (same as
+         * fs/proc's proc_cwd_link). Checking task->fs and then locking it
+         * unlocked races with the target exiting.
+         */
+        task_lock(task);
         if (!task->fs) {
+            task_unlock(task);
             mem_region->header.size = sizeof(struct osi_result_header);
             mem_region->header.op = HYPER_RESP_READ_OK;
             goto cleanup;
         }
-
-        // Safely extract the pwd struct
-        spin_lock(&task->fs->lock);
-        pwd = task->fs->pwd;
-        path_get(&pwd);
-        spin_unlock(&task->fs->lock);
+        get_fs_pwd(task->fs, &pwd);
+        task_unlock(task);
 
         path_buf = kmalloc(PATH_MAX, GFP_KERNEL);
         if (path_buf) {
