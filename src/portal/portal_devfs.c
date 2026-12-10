@@ -676,7 +676,7 @@ void handle_op_devfs_create_device(portal_region *mem_region)
 {
     struct portal_devfs_create_req *req = (struct portal_devfs_create_req *)PORTAL_DATA(mem_region);
     struct portal_devfs_entry *pe;
-    int ret, id;
+    int ret = -ENOMEM, id;
     dev_t devt = 0;
     
     char *final_device_name = NULL;
@@ -780,6 +780,7 @@ void handle_op_devfs_create_device(portal_region *mem_region)
             pe->gd = blk_mq_alloc_disk(&pe->tag_set, &lim, pe);
         }
         if (IS_ERR(pe->gd)) {
+            ret = PTR_ERR(pe->gd);
             unregister_blkdev(major, final_device_name);
             goto fail_alloc;
         }
@@ -787,6 +788,7 @@ void handle_op_devfs_create_device(portal_region *mem_region)
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
         pe->gd = blk_mq_alloc_disk(&pe->tag_set, pe);
         if (IS_ERR(pe->gd)) {
+            ret = PTR_ERR(pe->gd);
             unregister_blkdev(major, final_device_name);
             goto fail_alloc;
         }
@@ -794,6 +796,7 @@ void handle_op_devfs_create_device(portal_region *mem_region)
 #else
         pe->gd = alloc_disk(1); 
         if (!pe->gd) {
+            ret = -ENOMEM;
             unregister_blkdev(major, final_device_name);
             goto fail_alloc;
         }
@@ -816,6 +819,8 @@ void handle_op_devfs_create_device(portal_region *mem_region)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
         ret = add_disk(pe->gd);
         if (ret) {
+            printk(KERN_ERR "portal_devfs: failed to create block device /dev/%s: "
+                   "add_disk error %d\n", final_device_name, ret);
             put_disk(pe->gd);
             unregister_blkdev(major, final_device_name);
             /*
@@ -866,7 +871,8 @@ void handle_op_devfs_create_device(portal_region *mem_region)
         cdev_init(&pe->cdev, &pe->fops);
         pe->cdev.owner = THIS_MODULE;
 
-        if (cdev_add(&pe->cdev, devt, 1)) {
+        ret = cdev_add(&pe->cdev, devt, 1);
+        if (ret) {
             // Not live: cdev_add() takes no reference on failure, so pe can go.
             // A shared-region minor belongs to a larger reserved block; only
             // standalone (static-major) registrations own their region.
@@ -883,6 +889,8 @@ void handle_op_devfs_create_device(portal_region *mem_region)
 
         pe->device = device_create(portal_class, NULL, devt, NULL, "%s", final_device_name);
         if (IS_ERR(pe->device)) {
+            printk(KERN_ERR "portal_devfs: failed to create char device /dev/%s: "
+                   "device_create error %ld\n", final_device_name, PTR_ERR(pe->device));
             spin_lock(&devfs_entry_lock);
             list_del(&pe->list);
             spin_unlock(&devfs_entry_lock);
@@ -935,6 +943,8 @@ void handle_op_devfs_create_device(portal_region *mem_region)
     return;
 
 fail_alloc:
+    printk(KERN_ERR "portal_devfs: failed to create %s /dev/%s: error %d\n",
+           pe->is_block ? "block device" : "char device", final_device_name, ret);
     kfree(pe->name);
     kfree(pe);
     kfree(final_device_name);
