@@ -189,7 +189,7 @@ void handle_op_osi_proc(portal_region *mem_region)
     {
         const struct cred *cred = __task_cred(task);
 
-        proc->ppid = pid_alive(task) ? rcu_dereference(task->real_parent)->pid : 0;
+        proc->ppid = pid_alive(task) ? rcu_dereference(task->real_parent)->tgid : 0;
         proc->uid = (cred->uid.val);
         proc->gid = (cred->gid.val);
         proc->euid = (cred->euid.val);
@@ -355,7 +355,7 @@ void handle_op_osi_proc_all(portal_region *mem_region)
 
         node = &node_arr[count];
         node->pid = (task->pid);
-        node->ppid = (task->real_parent ? task->real_parent->pid : 0);
+        node->ppid = (task->real_parent ? task->real_parent->tgid : 0);
         node->create_time = (task->start_time);
         node->uid = (task->cred->uid.val);
         node->gid = (task->cred->gid.val);
