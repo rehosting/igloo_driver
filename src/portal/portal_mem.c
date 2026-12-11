@@ -190,6 +190,29 @@ static unsigned long portal_copy_from_user(void *to, const void __user *from,
     return left;
 }
 
+int portal_task_mm_peek(struct task_struct *task, struct mm_struct **mm, bool *locked)
+{
+    *locked = false;
+    if (task == current) {
+        *mm = (task->flags & PF_KTHREAD) ? NULL : READ_ONCE(task->mm);
+        return 0;
+    }
+    if (igloo_portal_context_atomic()) {
+        /*
+         * task_lock is not an irq-safe lock, so don't touch it from
+         * interrupt context, and only try it otherwise: this probe may have
+         * hit inside that very task_lock section on this CPU.
+         */
+        if (in_interrupt() || !spin_trylock(&task->alloc_lock))
+            return -EWOULDBLOCK;
+    } else {
+        task_lock(task);
+    }
+    *locked = true;
+    *mm = (task->flags & PF_KTHREAD) ? NULL : task->mm;
+    return 0;
+}
+
 void handle_op_read(portal_region *mem_region)
 {
     int resp;
