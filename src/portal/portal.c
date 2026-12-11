@@ -216,7 +216,7 @@ static bool handle_post_memregion(portal_region *mem_region){
 }
 
 static int __igloo_portal(unsigned long num, unsigned long arg1,
-                          unsigned long arg2, bool atomic,
+                          unsigned long arg2, bool atomic, bool may_resched,
                           bool *user_write_fault);
 
 /* The write op just handled targeted user memory and failed. */
@@ -243,7 +243,8 @@ void check_portal_interrupt(void){
     if (irqs_disabled() || in_interrupt())
         return;
     events = xchg(&portal_events, 0);
-    if (__igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, events, false, NULL) == -ENOMEM) {
+    /* may_resched: the window's ops sleep anyway (see above). */
+    if (__igloo_portal(IGLOO_HYPER_PORTAL_INTERRUPT, (unsigned long) &portal_interrupt, events, false, true, NULL) == -ENOMEM) {
         /*
          * No region page, so no window. The host's request (portal_interrupt)
          * is still set; hand the event bits back so the next sleepable call
@@ -258,6 +259,15 @@ void check_portal_interrupt(void){
  * atomic: the caller is a kprobe, kretprobe, ftrace or fprobe handler and may
  * not sleep. Everyone else (syscall hooks, uprobes, module init) may.
  *
+ * may_resched: the caller is known to be able to sleep, so the loop may call
+ * cond_resched() between the host's ops. A call runs one hypercall per op and
+ * the host can send hundreds (a portal window installing a batch of /dev
+ * nodes). Under TCG the guest's clock keeps running while the host works, so
+ * without a quiescent state between ops a long call on a kernel without
+ * preemption trips the RCU stall detector (rcu_sched detected stalls ...
+ * igloo_portal) and starves everything else on the CPU. Never set for atomic
+ * calls.
+ *
  * If @user_write_fault is not NULL, set it when the call ended with
  * HYPER_OP_WRITE_LAST and a write to user memory in it failed (copy_to_user
  * faulted: a read-only mapping, an unmapped address). Ending with WRITE_LAST
@@ -266,7 +276,7 @@ void check_portal_interrupt(void){
  * caller as -EFAULT, as the real fop would.
  */
 static int __igloo_portal(unsigned long num, unsigned long arg1,
-                          unsigned long arg2, bool atomic,
+                          unsigned long arg2, bool atomic, bool may_resched,
                           bool *user_write_fault)
 {
     unsigned long ret, page = 0;
@@ -348,6 +358,13 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
         }
         if (op == HYPER_OP_WRITE && user_write_failed(region))
             write_failed = true;
+        /*
+         * More ops follow. Report a quiescent state, and let anything that
+         * became runnable while the host worked have the CPU, before asking
+         * for the next one.
+         */
+        if (may_resched)
+            cond_resched();
     }
 
     /* Never leave the bounce buffer claimed by a call that is over. */
@@ -383,21 +400,31 @@ bool igloo_portal_context_atomic(void)
     return this_cpu_read(portal_slots.depth) != 0;
 }
 
+/* Syscall hooks, uprobe handlers and module init: always task context. */
 int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
 {
-    return __igloo_portal(num, arg1, arg2, false, NULL);
+    return __igloo_portal(num, arg1, arg2, false, true, NULL);
 }
 
 int igloo_portal_atomic(unsigned long num, unsigned long arg1, unsigned long arg2)
 {
-    return __igloo_portal(num, arg1, arg2, true, NULL);
+    return __igloo_portal(num, arg1, arg2, true, false, NULL);
 }
 
-/* igloo_portal (or igloo_portal_atomic), reporting a user-memory output fault. */
+/*
+ * igloo_portal (or igloo_portal_atomic), reporting a user-memory output fault.
+ * Its caller (a direct trampoline) picks @atomic with
+ * igloo_portal_context_atomic(), which can't see a spinlock or
+ * preempt_disable() section on a kernel without CONFIG_PREEMPT_COUNT. A
+ * cond_resched() in such a section would sleep holding the lock, so only
+ * reschedule between ops when that check is exact.
+ */
 int igloo_portal_fault(unsigned long num, unsigned long arg1, unsigned long arg2,
                        bool atomic, bool *user_write_fault)
 {
-    return __igloo_portal(num, arg1, arg2, atomic, user_write_fault);
+    return __igloo_portal(num, arg1, arg2, atomic,
+                          !atomic && IS_ENABLED(CONFIG_PREEMPT_COUNT),
+                          user_write_fault);
 }
 
 
