@@ -853,6 +853,45 @@ fail:
     igloo_debug_osi("igloo: procenv failure, returning '%s'\n", PORTAL_DATA(mem_region));
 }
 
+/*
+ * Return the next open file at or after *fd with a reference held, or NULL.
+ * The exported helper changed name and semantics over time:
+ *   >= 6.13:       fget_task_next() (takes the reference, handles RCU itself)
+ *   6.7 .. 6.12:   task_lookup_next_fdget_rcu() (takes the reference; caller
+ *                  holds rcu_read_lock)
+ *   6.1 .. 6.6:    task_lookup_next_fd_rcu() (no reference; caller holds
+ *                  rcu_read_lock and takes it with get_file_rcu(), skipping a
+ *                  file whose f_count already reached zero)
+ * It exists in 6.0 but is not exported until 6.1; older kernels use the
+ * fdtable walk under files->file_lock in read_fds instead.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+static struct file *portal_fget_task_next(struct task_struct *task, unsigned int *fd)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+    return fget_task_next(task, fd);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+    struct file *file;
+
+    rcu_read_lock();
+    file = task_lookup_next_fdget_rcu(task, fd);
+    rcu_read_unlock();
+    return file;
+#else
+    struct file *file;
+
+    rcu_read_lock();
+    for (;; (*fd)++) {
+        file = task_lookup_next_fd_rcu(task, fd);
+        if (!file || get_file_rcu(file))
+            break;
+    }
+    rcu_read_unlock();
+    return file;
+#endif
+}
+#endif
+
 void handle_op_read_fds(portal_region *mem_region)
 {
     struct task_struct *task;
@@ -977,7 +1016,7 @@ void handle_op_read_fds(portal_region *mem_region)
     string_offset = sizeof(struct osi_result_header) + (max_fds * sizeof(struct osi_fd_entry));
     string_buf = data_buf + string_offset;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
     /*
      * Modern fd tables must be walked through the exported helper. Raw fdtable
      * entries are RCU-managed and can be stale by the time d_path() consumes
@@ -987,7 +1026,7 @@ void handle_op_read_fds(portal_region *mem_region)
         unsigned int fd_cursor;
 
         for (fd_cursor = 0; ; fd_cursor++) {
-            file = fget_task_next(task, &fd_cursor);
+            file = portal_fget_task_next(task, &fd_cursor);
             if (!file) {
                 break;
             }
@@ -997,7 +1036,7 @@ void handle_op_read_fds(portal_region *mem_region)
         header->total_count = total_count;
 
         for (fd_cursor = (unsigned int)start_fd; ; fd_cursor++) {
-            file = fget_task_next(task, &fd_cursor);
+            file = portal_fget_task_next(task, &fd_cursor);
             if (!file) {
                 reached_end = true;
                 break;
