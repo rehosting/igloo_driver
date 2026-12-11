@@ -87,6 +87,7 @@ static atomic_long_t portal_dropped = ATOMIC_LONG_INIT(0);
 static atomic_long_t portal_slot_overflow = ATOMIC_LONG_INIT(0);
 static atomic_long_t portal_atomic_slept = ATOMIC_LONG_INIT(0);
 static atomic_long_t portal_atomic_refused = ATOMIC_LONG_INIT(0);
+static atomic_long_t portal_write_last_failed = ATOMIC_LONG_INIT(0);
 static unsigned long portal_max_depth;
 static unsigned long portal_reserve_pages;
 
@@ -110,6 +111,8 @@ module_param_cb(portal_atomic_slept, &portal_counter_ops, &portal_atomic_slept, 
 MODULE_PARM_DESC(portal_atomic_slept, "portal ops that scheduled while handling a probe-context call (a driver bug)");
 module_param_cb(portal_atomic_refused, &portal_counter_ops, &portal_atomic_refused, 0444);
 MODULE_PARM_DESC(portal_atomic_refused, "portal ops refused because they may sleep and the call came from a probe handler");
+module_param_cb(portal_write_last_failed, &portal_counter_ops, &portal_write_last_failed, 0444);
+MODULE_PARM_DESC(portal_write_last_failed, "WRITE_LAST writes that failed; WRITE_LAST has no reply, so the host is not told");
 module_param(portal_max_depth, ulong, 0444);
 MODULE_PARM_DESC(portal_max_depth, "deepest nesting of atomic portal calls seen on one CPU");
 module_param(portal_reserve_pages, ulong, 0444);
@@ -211,9 +214,10 @@ static const char *portal_op_name(int op)
  * They run with page faults disabled, so a user access to a page that isn't
  * present, or a write to a copy-on-write or zero page, fails instead of
  * sleeping in the fault handler: READ answers PARTIAL or FAIL, READ_STR and
- * READ_PTR_ARRAY stop short, WRITE answers WRITE_FAIL. WRITE_LAST has no
- * reply, so its failure is not reported to the host. On kernels with
- * CONFIG_PREEMPT_COUNT this was already the case inside a probe handler.
+ * READ_PTR_ARRAY stop short, WRITE answers WRITE_FAIL, and a failed
+ * WRITE_LAST, which has no reply, is counted in portal_write_last_failed. On
+ * kernels with CONFIG_PREEMPT_COUNT this was already the case inside a probe
+ * handler.
  *
  * FFI_EXEC is the exception to "doesn't sleep": it calls whatever kernel
  * function the host names, and that function must not sleep;
@@ -330,9 +334,23 @@ static bool handle_post_memregion(portal_region *mem_region, bool atomic){
         handler(mem_region);
         if (atomic)
             pagefault_enable();
-        /* WRITE_LAST is the host's last op: no reply, end the loop. */
-        if (op == HYPER_OP_WRITE_LAST)
+        /*
+         * WRITE_LAST is the host's last op: no reply, end the loop. So the
+         * host never hears that it failed (from a probe handler: any page
+         * that needs a fault); count it and say so here instead.
+         */
+        if (op == HYPER_OP_WRITE_LAST) {
             more = false;
+            if (mem_region->header.op == HYPER_RESP_WRITE_FAIL) {
+                long n = atomic_long_inc_return(&portal_write_last_failed);
+
+                pr_warn_ratelimited("igloo: portal WRITE_LAST of %llu bytes at %#llx failed%s; the host is not told; %ld so far\n",
+                                    (unsigned long long)mem_region->header.size,
+                                    (unsigned long long)mem_region->header.addr,
+                                    atomic ? " in a probe-context call (page faults disabled)" : "",
+                                    n);
+            }
+        }
     } else {
         igloo_pr_debug( "igloo: No handler for operation: %d\n", op);
         mem_region->header.op = HYPER_RESP_WRITE_FAIL;

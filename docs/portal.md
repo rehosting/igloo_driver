@@ -206,7 +206,12 @@ These are defined alongside the operations in `portal_types.h`:
 Kprobe, kretprobe, ftrace and fprobe handlers can't sleep, so a portal call
 made from one (an *atomic* call) runs only the ops that never sleep, with page
 faults disabled: a user access to a page that isn't present, or a write to a
-copy-on-write or zero page, fails instead of waiting for it.
+copy-on-write or zero page, fails instead of waiting for it. `read` answers
+`HYPER_RESP_READ_PARTIAL` or `HYPER_RESP_READ_FAIL` and `write` answers
+`HYPER_RESP_WRITE_FAIL`. `write_last` has no reply, so its failure is counted in
+the `portal_write_last_failed` module parameter and logged in the guest
+instead; a host should not end a probe-context call with a user write it needs
+to know about.
 
 | Runs | Ops |
 |---|---|
