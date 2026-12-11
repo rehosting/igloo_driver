@@ -65,6 +65,21 @@ struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_current
 void portal_op_would_block(portal_region *mem_region, int op);
 
 /*
+ * The target's mm for a handler that reads current's user memory directly
+ * and other tasks' through access_remote_vm(). In a call that may sleep this
+ * is get_target_task_mm() and *counted is set: put it with portal_mm_put().
+ * In an atomic call it is current's mm without a reference (*counted false),
+ * and ERR_PTR(-EWOULDBLOCK) for any other task.
+ */
+struct mm_struct *portal_target_mm(portal_region *mem_region, bool *is_current,
+                                   bool *counted);
+static inline void portal_mm_put(struct mm_struct *mm, bool counted)
+{
+    if (mm && counted)
+        mmput(mm);
+}
+
+/*
  * The mm of @task, to read its fields (not its memory), without taking a
  * reference, which an atomic caller could end up dropping last (mmput()
  * sleeps). NULL for kernel threads and tasks past exit_mm().

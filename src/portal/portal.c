@@ -6,6 +6,7 @@
 #include <linux/moduleparam.h>
 #include <linux/uaccess.h>
 #include "portal_op_list.h"
+#include "portal_tramp.h"
 #include <linux/netdevice.h>
 #include <net/net_namespace.h>
 
@@ -204,7 +205,8 @@ static const char *portal_op_name(int op)
 /*
  * Ops a probe-context (atomic) call may run: they don't allocate with
  * GFP_KERNEL, take a sleeping lock, call into the VFS or reach a
- * might_sleep(). Every other op is refused: see portal_op_would_block().
+ * might_sleep(), and any spinlock they take on another task's behalf is only
+ * tried. Every other op is refused: see portal_op_would_block().
  *
  * They run with page faults disabled, so a user access to a page that isn't
  * present, or a write to a copy-on-write or zero page, fails instead of
@@ -218,9 +220,10 @@ static const char *portal_op_name(int op)
  * portal_check_slept() reports it if it does. igloo_kzalloc(), which the
  * host calls for kffi arguments, allocates atomically inside an atomic call.
  *
- * OSI_PROC reads another task's mm under its task_lock, which it only tries
- * here (portal_task_mm_peek()); if it is held, the op is refused with
- * portal_op_would_block().
+ * Some of these refuse part of their work themselves, with
+ * portal_op_would_block(): OSI_PROC for another task whose task_lock is
+ * held (portal_task_mm_peek()), and READ_PROCARGS/ARGV/ENV for any task but
+ * current.
  */
 static bool portal_op_atomic_ok(int op)
 {
@@ -235,7 +238,22 @@ static bool portal_op_atomic_ok(int op)
     case HYPER_OP_KALLSYMS_LOOKUP:
     case HYPER_OP_FFI_EXEC:
     case HYPER_OP_WRITE_LAST:
+    /* RCU lookup and a per-CPU reference count */
+    case HYPER_OP_LOOKUP_NETDEV:
+    case HYPER_OP_GET_NETDEV_STATE:
+    /* a WRITE_ONCE */
+    case HYPER_OP_SET_SCOPE_ENABLED:
+    case HYPER_OP_SET_PORTALCALL_FASTPATH:
+    /* GFP_ATOMIC inside an atomic call */
+    case HYPER_OP_COPY_BUF_GUEST:
+    /* current only; the handler refuses other tasks */
+    case HYPER_OP_READ_PROCARGS:
+    case HYPER_OP_READ_PROCARGV:
+    case HYPER_OP_READ_PROCENV:
         return true;
+    case HYPER_OP_TRAMP_GENERATE:
+        /* an atomic counter, where the trampolines are direct stubs */
+        return !portal_tramp_generate_may_sleep();
     default:
         return false;
     }

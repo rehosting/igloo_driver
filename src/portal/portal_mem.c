@@ -148,6 +148,33 @@ struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_current
     return mm;
 }
 
+struct mm_struct *portal_target_mm(portal_region *mem_region, bool *is_current,
+                                   bool *counted)
+{
+    pid_t target_pid = (pid_t)(mem_region->header.pid);
+    struct task_struct *task;
+
+    if (!igloo_portal_context_atomic()) {
+        *counted = true;
+        return get_target_task_mm(mem_region, is_current);
+    }
+    *counted = false;
+    /* Pointer comparison only: task is not used after the RCU section. */
+    rcu_read_lock();
+    if (target_pid == CURRENT_PID_NUM)
+        task = current;
+    else
+        task = pid_task(find_pid_ns(target_pid, &init_pid_ns), PIDTYPE_PID);
+    rcu_read_unlock();
+    if (!task)
+        return NULL;
+    if (task != current)
+        return ERR_PTR(-EWOULDBLOCK);
+    if (is_current)
+        *is_current = true;
+    return (current->flags & PF_KTHREAD) ? NULL : READ_ONCE(current->mm);
+}
+
 int portal_task_mm_peek(struct task_struct *task, struct mm_struct **mm, bool *locked)
 {
     *locked = false;
@@ -461,7 +488,9 @@ void handle_op_copy_buf_guest(portal_region *mem_region)
     igloo_pr_debug("igloo: Handling COPY_BUF_GUEST for size %llu\n", (unsigned long long) req->size);
 
     // kzalloc takes size_t, so this handles truncation on 32-bit systems implicitly
-    buf = kzalloc(req->size, GFP_KERNEL);
+    /* From a probe handler (an atomic portal call) this must not sleep. */
+    buf = kzalloc(req->size, igloo_portal_context_atomic() ?
+                             GFP_ATOMIC | __GFP_NOWARN : GFP_KERNEL);
     if (!buf) {
         igloo_pr_debug("igloo: kzalloc failed for size %llu\n", (unsigned long long) req->size);
         mem_region->header.op = HYPER_RESP_READ_FAIL;

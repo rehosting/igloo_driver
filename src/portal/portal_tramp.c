@@ -121,6 +121,19 @@ unsigned long portal_tramp_lookup_name(const char *name)
 
 static atomic_t tramp_id_counter = ATOMIC_INIT(0);
 
+/*
+ * Direct stubs only take an id from the counter; the fallback below
+ * registers an fprobe, ftrace ops or a kprobe on the trampoline, which sleep.
+ */
+bool portal_tramp_generate_may_sleep(void)
+{
+#ifdef PORTAL_TRAMP_DIRECT
+    return false;
+#else
+    return true;
+#endif
+}
+
 #ifdef PORTAL_TRAMP_DIRECT
 
 // Returns trampoline id on success, <0 on error
