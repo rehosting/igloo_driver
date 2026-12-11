@@ -18,6 +18,11 @@
 #include <trace/syscall.h>
 #include <asm/syscall.h>
 #include <linux/printk.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+#include <linux/sched/mm.h>     /* mmput */
+#include <linux/sched/task.h>   /* task_lock */
+#endif
 #include "portal_abi.h"
 #include "igloo_hypercall.h"
 #include "igloo.h"
@@ -51,6 +56,25 @@ struct task_struct *get_target_task_by_id(portal_region *mem_region);
 // live until mmput(). Returns NULL for no task / kernel thread / exiting task.
 // When non-NULL and is_current is provided, *is_current reflects task==current.
 struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_current);
+
+/*
+ * The mm of @task, to read its fields (not its memory), without taking a
+ * reference, which an atomic caller could end up dropping last (mmput()
+ * sleeps). NULL for kernel threads and tasks past exit_mm().
+ *  - current: read directly. Only current replaces or clears its own mm
+ *    (exec, exit), and it drops the old one after clearing the pointer, so
+ *    a non-NULL value stays live while we run on its behalf.
+ *  - another task: under its task_lock, which exec and exit_mm() hold while
+ *    they change task->mm. An atomic caller only tries the lock, and not at
+ *    all from interrupt context; then this returns -EWOULDBLOCK.
+ * Returns 0 with *locked set when the caller must portal_task_mm_unlock().
+ */
+int portal_task_mm_peek(struct task_struct *task, struct mm_struct **mm, bool *locked);
+static inline void portal_task_mm_unlock(struct task_struct *task, bool locked)
+{
+    if (locked)
+        task_unlock(task);
+}
 
 // Generate handler prototypes
 #define X(lower, upper) void handle_op_##lower(portal_region *mem_region);

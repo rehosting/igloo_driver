@@ -132,6 +132,7 @@ void handle_op_osi_proc(portal_region *mem_region)
 {
     struct task_struct *task;
     struct mm_struct *mm = NULL;
+    bool locked = false;
     struct osi_proc *proc;
     size_t name_len = 0;
     size_t total_size = sizeof(struct osi_proc);
@@ -149,7 +150,17 @@ void handle_op_osi_proc(portal_region *mem_region)
     // Now we can safely use task->pid
     igloo_debug_osi("igloo: Handling HYPER_OP_OSI_PROC for PID %d\n", task->pid);
 
-    mm = get_task_mm(task);
+    /*
+     * Only the mm's fields are read, so peek at it instead of get_task_mm():
+     * the mmput() that has to follow can sleep (might_sleep(), and the whole
+     * exit_mmap() if the task exits meanwhile), and this op is allowed from
+     * probe handlers.
+     */
+    if (portal_task_mm_peek(task, &mm, &locked)) {
+        igloo_debug_osi("igloo: OSI_PROC: pid %d's task_lock is busy in a probe-context call\n", task->pid);
+        mem_region->header.op = HYPER_RESP_READ_FAIL;
+        goto cleanup;
+    }
 
     // Initialize the OSI proc structure at the beginning of data buffer
     proc = (struct osi_proc *)data_buf;
@@ -176,6 +187,7 @@ void handle_op_osi_proc(portal_region *mem_region)
     } else {
         proc->pgd = 0;
     }
+    portal_task_mm_unlock(task, locked);
     proc->start_time = (task->start_time);
     proc->pid = (task->pid);
     /*
@@ -218,7 +230,6 @@ void handle_op_osi_proc(portal_region *mem_region)
     mem_region->header.op = (HYPER_RESP_READ_OK);
 
 cleanup:
-    if (mm) mmput(mm);
     if (task) put_task_struct(task);
 }
 
