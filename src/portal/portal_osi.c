@@ -927,7 +927,7 @@ fail:
  * fdtable walk under files->file_lock in read_fds instead.
  */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-static struct file *portal_fget_task_next(struct task_struct *task, unsigned int *fd)
+struct file *portal_fget_task_next(struct task_struct *task, unsigned int *fd)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
     return fget_task_next(task, fd);

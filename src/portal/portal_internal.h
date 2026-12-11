@@ -52,6 +52,11 @@ struct task_struct *get_target_task_by_id(portal_region *mem_region);
 // When non-NULL and is_current is provided, *is_current reflects task==current.
 struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_current);
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+// The next open file at or after *fd, with a reference held (portal_osi.c).
+struct file *portal_fget_task_next(struct task_struct *task, unsigned int *fd);
+#endif
+
 // Generate handler prototypes
 #define X(lower, upper) void handle_op_##lower(portal_region *mem_region);
 PORTAL_OP_LIST
