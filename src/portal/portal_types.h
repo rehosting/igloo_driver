@@ -73,12 +73,21 @@ typedef union {
  * The guest copies data[] to header.addr with copy_to_user() and writes 0.
  * Each value has one writer, so neither side read-modify-writes it.
  */
-#define PORTAL_BOUNCE_BYTES (64 * 1024)
 struct portal_bounce {
     unsigned long owner;
     unsigned long size;     /* bytes of data[] */
     uint8_t data[];
 };
+
+/*
+ * data[] holds at least a whole 64 KiB, so a 64 KiB read() (dd bs=64k,
+ * stdio and many copy loops) fits in one hand-over. With the header on top
+ * that needs one more page, so the buffer is 64 KiB + header rounded up to
+ * a page, and data[] is the rest of it: 69,616 bytes with 4 KiB pages
+ * (69,624 on 32-bit), more with larger pages. The host reads @size, not
+ * this constant.
+ */
+#define PORTAL_BOUNCE_BYTES PAGE_ALIGN(sizeof(struct portal_bounce) + 64 * 1024)
 
 // OSI data structures based on osi_types.h
 struct osi_proc_handle {
