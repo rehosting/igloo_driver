@@ -26,10 +26,11 @@
 #define PORTAL_TRAMP_NAMED 0
 #endif
 
-#if defined(CONFIG_X86_64) || defined(CONFIG_ARM) || defined(CONFIG_ARM64) || \
-    defined(CONFIG_MIPS) || defined(CONFIG_PPC) || defined(CONFIG_RISCV) || \
-    defined(CONFIG_LOONGARCH)
-#define PORTAL_TRAMP_DIRECT 1
+#if !(defined(CONFIG_X86_64) || defined(CONFIG_ARM) || defined(CONFIG_ARM64) || \
+      defined(CONFIG_MIPS) || defined(CONFIG_PPC) || defined(CONFIG_RISCV) || \
+      defined(CONFIG_LOONGARCH))
+/* a new arch needs a stub in portal_tramp_stubs.S and its cases in portal_tramp_regs.h */
+#error "portal_tramp: no trampoline stubs for this architecture"
 #endif
 
 #if defined(CONFIG_ARM) && defined(CONFIG_THUMB2_KERNEL)

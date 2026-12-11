@@ -24,8 +24,6 @@
 #include <linux/linkage.h>
 #include "portal_tramp_stub.h"
 
-#ifdef PORTAL_TRAMP_DIRECT
-
 #ifdef CONFIG_OBJTOOL		/* x86_64 and loongarch64 6.13 */
 #include <asm/unwind_hints.h>
 #endif
@@ -389,5 +387,3 @@ portal_tramp_common:
 	jr $ra
 #endif
 	.size portal_tramp_common, . - portal_tramp_common
-
-#endif /* PORTAL_TRAMP_DIRECT */

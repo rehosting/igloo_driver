@@ -23,8 +23,7 @@
  * arm lr, arm64 x30, mips ra, ppc link, riscv/loongarch ra): the stub leaves
  * it alone and portal_tramp_common passes it down.
  *
- * PORTAL_TRAMP_DIRECT (portal_tramp_stub.h) is defined for the architectures
- * handled here; any other keeps the probe-based trampolines in portal_tramp.c.
+ * portal_tramp_stub.h refuses to build for an architecture not handled here.
  */
 #ifndef PORTAL_TRAMP_REGS_H
 #define PORTAL_TRAMP_REGS_H
@@ -33,8 +32,6 @@
 #include <linux/string.h>
 #include <asm/ptrace.h>
 #include "portal_tramp_stub.h"
-
-#ifdef PORTAL_TRAMP_DIRECT
 
 /*
  * Argument registers portal_tramp_common saves (regargs). The rest of a
@@ -204,5 +201,4 @@ portal_tramp_regs_ret(const struct pt_regs *r)
 #endif
 }
 
-#endif /* PORTAL_TRAMP_DIRECT */
 #endif /* PORTAL_TRAMP_REGS_H */
