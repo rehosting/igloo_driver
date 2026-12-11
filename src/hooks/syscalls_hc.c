@@ -207,6 +207,9 @@ static inline void fill_handler(struct syscall_event *args, int argc, const unsi
     args->pid = task_pid_nr(current);
     args->create_time = current->start_time;
     args->retval = 0; // Initialize to 0, will be set by hypercall
+    args->log_row = NULL;
+    args->log_row_len = 0;
+    args->log_row_status = SYSCALL_LOG_ROW_NONE;
 
     regs = task_pt_regs(current);
     args->regs = regs;
@@ -459,6 +462,8 @@ static inline void capture_syscall_event(struct syscall_event *dest,
     memcpy(dest, template, sizeof(struct syscall_event));
     dest->hook = &hook->hook;
     if (!is_entry) dest->retval = retval;
+    if (hook->hook.log_row)
+        dest->log_row_status = SYSCALL_LOG_ROW_PENDING;
 }
 
 /* Raise the copy size of each string slot to what this hook's filters need. */
@@ -582,6 +587,7 @@ static long process_syscall_hooks(
     struct syscall_event *batch = stack_batch;
     struct syscall_event template_event;
     struct igloo_user_strs *ustrs;
+    struct syscall_log_row log_row = { 0 };
 
     struct kernel_syscall_hook *hook;
     int match_count = 0;
@@ -712,6 +718,15 @@ static long process_syscall_hooks(
         if (!is_entry) {
             batch[i].retval = modified_ret;
         }
+        if (batch[i].log_row_status == SYSCALL_LOG_ROW_PENDING) {
+            /* one row per syscall, rebuilt only if an earlier hook changed
+             * the return value */
+            if (!log_row.built || log_row.retval != batch[i].retval)
+                syscall_log_row_build(&log_row, normsc, name_hash, &batch[i]);
+            batch[i].log_row = log_row.buf;
+            batch[i].log_row_len = log_row.len;
+            batch[i].log_row_status = log_row.status;
+        }
         do_hyp(is_entry, &batch[i]);
         if (is_entry) {
             // Handle argument modifications
@@ -744,6 +759,7 @@ static long process_syscall_hooks(
         }
     }
     // 5. Cleanup
+    syscall_log_row_free(&log_row);
     if (using_heap) {
         kfree(batch);
     }

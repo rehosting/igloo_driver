@@ -51,4 +51,5 @@
     X(vfs_read, VFS_READ) \
     X(vfs_close, VFS_CLOSE) \
     X(write_last, WRITE_LAST) \
-    X(read_procargv, READ_PROCARGV)
+    X(read_procargv, READ_PROCARGV) \
+    X(syscall_log_spec, SYSCALL_LOG_SPEC)
