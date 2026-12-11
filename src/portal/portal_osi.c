@@ -339,6 +339,8 @@ void handle_op_osi_proc_all(portal_region *mem_region)
     for_each_process(task) {
         struct mm_struct *mm = task->mm;
         struct osi_proc_node *node;
+        const struct cred *cred;
+        struct task_struct *parent;
         size_t name_len;
         int ord;
 
@@ -354,13 +356,20 @@ void handle_op_osi_proc_all(portal_region *mem_region)
         }
 
         node = &node_arr[count];
+        /*
+         * Snapshot the cred pointer once: each task->cred->X load could see a
+         * different cred if commit_creds() runs concurrently (torn uid/euid).
+         * Same objective creds and real_parent read as osi_proc.
+         */
+        cred = __task_cred(task);
+        parent = rcu_dereference(task->real_parent);
         node->pid = (task->pid);
-        node->ppid = (task->real_parent ? task->real_parent->tgid : 0);
+        node->ppid = (parent ? parent->tgid : 0);
         node->create_time = (task->start_time);
-        node->uid = (task->cred->uid.val);
-        node->gid = (task->cred->gid.val);
-        node->euid = (task->cred->euid.val);
-        node->egid = (task->cred->egid.val);
+        node->uid = (cred->uid.val);
+        node->gid = (cred->gid.val);
+        node->euid = (cred->euid.val);
+        node->egid = (cred->egid.val);
 
         name_len = strnlen(task->comm, sizeof(node->comm) - 1);
         memcpy(node->comm, task->comm, name_len);
