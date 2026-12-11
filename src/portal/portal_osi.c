@@ -672,10 +672,11 @@ void handle_op_osi_mappings(portal_region *mem_region)
 
 void handle_op_read_procargs(portal_region *mem_region)
 {
-    bool is_current = false;
+    bool is_current = false, counted;
     /* Pin the target's mm (get_task_mm) so access_remote_vm never runs against
-     * a kernel-thread/exiting/reaped mm -- see get_target_task_mm(). */
-    struct mm_struct *mm = get_target_task_mm(mem_region, &is_current);
+     * a kernel-thread/exiting/reaped mm -- see get_target_task_mm(). From a
+     * probe handler: current only, see portal_target_mm(). */
+    struct mm_struct *mm = portal_target_mm(mem_region, &is_current, &counted);
     char *buf = PORTAL_DATA(mem_region);
     unsigned long arg_start, arg_end;
     size_t len = 0;
@@ -684,6 +685,11 @@ void handle_op_read_procargs(portal_region *mem_region)
 
     igloo_debug_osi("igloo: Handling HYPER_OP_READ_PROCARGS (pid=%llu, is_current=%d)\n",
                    (unsigned long long)(mem_region->header.pid), is_current);
+
+    if (IS_ERR(mm)) {
+        portal_op_would_block(mem_region, HYPER_OP_READ_PROCARGS);
+        return;
+    }
 
     if (!mm || !mm->arg_end || !mm->arg_start || mm->arg_end <= mm->arg_start) {
         igloo_debug_osi("igloo: Invalid memory area for procargs\n");
@@ -749,12 +755,11 @@ void handle_op_read_procargs(portal_region *mem_region)
     mem_region->header.size = (len);
     mem_region->header.op = (HYPER_RESP_READ_OK);
     igloo_debug_osi("igloo: Read procargs: len=%zu\n", len);
-    mmput(mm);
+    portal_mm_put(mm, counted);
     return;
 
 fail:
-    if (mm)
-        mmput(mm);
+    portal_mm_put(mm, counted);
     snprintf(PORTAL_DATA(mem_region), CHUNK_SIZE, "UNKNOWN_PROCARGS");
     mem_region->header.size = (strlen(PORTAL_DATA(mem_region)));
     mem_region->header.op = (HYPER_RESP_READ_FAIL);
@@ -783,12 +788,17 @@ fail:
  */
 void handle_op_read_procargv(portal_region *mem_region)
 {
-    bool is_current = false;
-    struct mm_struct *mm = get_target_task_mm(mem_region, &is_current);
+    bool is_current = false, counted;
+    struct mm_struct *mm = portal_target_mm(mem_region, &is_current, &counted);
     char *buf = PORTAL_DATA(mem_region);
     unsigned long offset = mem_region->header.addr;
     unsigned long arg_start, arg_end, total, src;
     size_t len;
+
+    if (IS_ERR(mm)) {
+        portal_op_would_block(mem_region, HYPER_OP_READ_PROCARGV);
+        return;
+    }
 
     if (!mm || !mm->arg_start || mm->arg_end <= mm->arg_start) {
         igloo_debug_osi("igloo: procargv: no argv area (pid=%llu)\n",
@@ -834,28 +844,33 @@ void handle_op_read_procargv(portal_region *mem_region)
     mem_region->header.size = len;
     mem_region->header.op = HYPER_RESP_READ_OK;
     igloo_debug_osi("igloo: procargv: offset %lu, %zu of %lu bytes\n", offset, len, total);
-    mmput(mm);
+    portal_mm_put(mm, counted);
     return;
 
 fail:
-    if (mm)
-        mmput(mm);
+    portal_mm_put(mm, counted);
     mem_region->header.size = 0;
     mem_region->header.op = HYPER_RESP_READ_FAIL;
 }
 
 void handle_op_read_procenv(portal_region *mem_region)
 {
-    bool is_current = false;
+    bool is_current = false, counted;
     /* Pin the target's mm (get_task_mm) so access_remote_vm never runs against
-     * a kernel-thread/exiting/reaped mm -- see get_target_task_mm(). */
-    struct mm_struct *mm = get_target_task_mm(mem_region, &is_current);
+     * a kernel-thread/exiting/reaped mm -- see get_target_task_mm(). From a
+     * probe handler: current only, see portal_target_mm(). */
+    struct mm_struct *mm = portal_target_mm(mem_region, &is_current, &counted);
     unsigned long env_start, env_end, len;
     char *buf = PORTAL_DATA(mem_region);
     int ret;
 
     igloo_debug_osi("igloo: Handling HYPER_OP_READ_PROCENV (pid=%llu, is_current=%d)\n",
                    (unsigned long long)(mem_region->header.pid), is_current);
+
+    if (IS_ERR(mm)) {
+        portal_op_would_block(mem_region, HYPER_OP_READ_PROCENV);
+        return;
+    }
 
     if (!mm || !mm->env_end || !mm->env_start || mm->env_end <= mm->env_start) {
         goto fail;
@@ -912,12 +927,11 @@ void handle_op_read_procenv(portal_region *mem_region)
     mem_region->header.size = (len);
     mem_region->header.op = (HYPER_RESP_READ_OK);
     igloo_debug_osi("igloo: Read procenv from stack: '%s' (len=%lu)\n", buf, len);
-    mmput(mm);
+    portal_mm_put(mm, counted);
     return;
 
 fail:
-    if (mm)
-        mmput(mm);
+    portal_mm_put(mm, counted);
     snprintf(PORTAL_DATA(mem_region), CHUNK_SIZE, "UNKNOWN_PROCENV");
     mem_region->header.size = (strlen(PORTAL_DATA(mem_region)));
     mem_region->header.op = (HYPER_RESP_READ_FAIL);

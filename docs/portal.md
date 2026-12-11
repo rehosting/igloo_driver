@@ -204,8 +204,15 @@ These are defined alongside the operations in `portal_types.h`:
 ## Ops from probe handlers
 
 Kprobe, kretprobe, ftrace and fprobe handlers can't sleep, so a portal call
-made from one (an *atomic* call) runs only the ops that never sleep
-(`portal_op_atomic_ok()` in `portal.c`).
+made from one (an *atomic* call) runs only the ops that never sleep, with page
+faults disabled: a user access to a page that isn't present, or a write to a
+copy-on-write or zero page, fails instead of waiting for it.
+
+| Runs | Ops |
+|---|---|
+| Always | `read`, `write`, `write_last`, `read_str`, `read_ptr_array`, `osi_proc_handles`, `osi_proc_all`, `kallsyms_lookup`, `ffi_exec` (the called function must not sleep), `lookup_netdev`, `get_netdev_state`, `set_scope_enabled`, `set_portalcall_fastpath`, `copy_buf_guest` (`GFP_ATOMIC`), `tramp_generate` (on the architectures with direct trampolines) |
+| Partly | `osi_proc`: another task's mm fields only if its `task_lock` is free and the call is not from interrupt context. `read_procargs`, `read_procargv`, `read_procenv`: the current task only. |
+| Never | Everything else: VFS and file ops, probe and hook (un)registration, pseudofile and netdev creation, MTD, `exec`, `dump`, `osi_mappings`, `osi_proc_exe`, `read_fds`, `register_portalcall_magic`. |
 
 An op that is not run is counted in the `portal_atomic_refused` module
 parameter and named in a ratelimited kernel message. The host gets
