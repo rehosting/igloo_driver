@@ -89,7 +89,9 @@ noinline u64 igloo_test_call_cb(igloo_test_cb_t cb, const struct igloo_cb_vals *
 
 void* igloo_kzalloc(size_t size)
 {
-    void *ptr = kzalloc(size, GFP_KERNEL);
+    /* The host calls this for kffi arguments, also inside a probe-context
+     * portal call, which must not sleep. */
+    void *ptr = kzalloc(size, igloo_portal_context_atomic() ? GFP_ATOMIC : GFP_KERNEL);
     if (!ptr) {
         printk(KERN_ERR "igloo: kzalloc failed for size %zu\n", size);
     }
