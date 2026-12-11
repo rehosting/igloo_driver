@@ -49,37 +49,12 @@ extern struct portal_bounce *portal_bounce;
 // Define handler function type
 typedef void (*portal_op_handler)(portal_region *mem_region);
 
-// Look up the target task by pid from mem_region. Returns it with a reference
-// held (get_task_struct); callers must put_task_struct() it. NULL if no task.
-struct task_struct *get_target_task_by_id(portal_region *mem_region);
-
-// Safely acquire the target task's mm for remote memory access. Looks up the
-// task and pins its mm with get_task_mm() under rcu, so the returned mm stays
-// live until mmput(). Returns NULL for no task / kernel thread / exiting task.
-// When non-NULL and is_current is provided, *is_current reflects task==current.
-struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_current);
-
 /*
  * Refuse (the rest of) an op because the call came from a probe handler:
  * HYPER_RESP_WOULDBLOCK to a host that understands it, READ_FAIL otherwise.
  * Only for use while igloo_portal_context_atomic().
  */
 void portal_op_would_block(portal_region *mem_region, int op);
-
-/*
- * The target's mm for a handler that reads current's user memory directly
- * and other tasks' through access_remote_vm(). In a call that may sleep this
- * is get_target_task_mm() and *counted is set: put it with portal_mm_put().
- * In an atomic call it is current's mm without a reference (*counted false),
- * and ERR_PTR(-EWOULDBLOCK) for any other task.
- */
-struct mm_struct *portal_target_mm(portal_region *mem_region, bool *is_current,
-                                   bool *counted);
-static inline void portal_mm_put(struct mm_struct *mm, bool counted)
-{
-    if (mm && counted)
-        mmput(mm);
-}
 
 /*
  * The mm of @task, to read its fields (not its memory), without taking a
