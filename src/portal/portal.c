@@ -56,8 +56,8 @@ static struct notifier_block portal_netdev_nb = {
  * A call from a probe handler (kprobe, kretprobe, ftrace, fprobe) can't sleep.
  * It takes its page from the first of these that works:
  *
- *   1. a per-CPU reserved slot, indexed by how deeply portal calls are nested
- *      on this CPU (a probe, then an interrupt that hits another probe, ...);
+ *   1. a free per-CPU reserved slot (calls nest on one CPU: a probe, then
+ *      an interrupt that hits another probe, ...);
  *   2. GFP_ATOMIC, if this CPU's slots are all in use.
  *
  * Calls that may sleep allocate with GFP_KERNEL. If no page can be had, the
@@ -67,9 +67,18 @@ static struct notifier_block portal_netdev_nb = {
  */
 #define PORTAL_SLOTS 4
 
+/*
+ * busy: which page[] a call holds. depth: atomic calls in progress that
+ * entered on this CPU. Both are atomic and are released through the pointer
+ * saved at entry, not this_cpu: on kernels without CONFIG_PREEMPT_COUNT,
+ * preempt_disable() doesn't stop an op that sleeps by mistake from moving
+ * the task to another CPU, and the call must still give back what it took on
+ * the CPU it took it from, in whatever order calls end there.
+ */
 struct portal_cpu_slots {
     unsigned long page[PORTAL_SLOTS];
-    unsigned int depth;
+    unsigned long busy;
+    atomic_t depth;
 };
 static DEFINE_PER_CPU(struct portal_cpu_slots, portal_slots);
 
@@ -179,15 +188,39 @@ static const portal_op_handler op_handlers[] = {
 #undef X
 };
 
+static const char *const op_names[] = {
+#define X(lower, upper) [HYPER_OP_##upper] = #upper,
+    PORTAL_OP_LIST
+#undef X
+};
+
+static const char *portal_op_name(int op)
+{
+    if (op > HYPER_OP_NONE && op < ARRAY_SIZE(op_names) && op_names[op])
+        return op_names[op];
+    return "unknown";
+}
+
 /*
  * Ops a probe-context (atomic) call may run: they don't allocate with
- * GFP_KERNEL, take a sleeping lock or call into the VFS. They run with page
- * faults disabled, so a user access to a page that isn't present fails
- * instead of sleeping in the fault handler. FFI_EXEC calls whatever the host
- * names; igloo_kzalloc(), which the host calls for kffi arguments, allocates
- * atomically inside an atomic call. Every other op is refused: it gets a FAIL
- * response, portal_atomic_refused counts it, and a ratelimited message names
- * it.
+ * GFP_KERNEL, take a sleeping lock, call into the VFS or reach a
+ * might_sleep(). Every other op is refused: it gets a FAIL response,
+ * portal_atomic_refused counts it, and a ratelimited message names it.
+ *
+ * They run with page faults disabled, so a user access to a page that isn't
+ * present, or a write to a copy-on-write or zero page, fails instead of
+ * sleeping in the fault handler: READ answers PARTIAL or FAIL, READ_STR and
+ * READ_PTR_ARRAY stop short, WRITE answers WRITE_FAIL. WRITE_LAST has no
+ * reply, so its failure is not reported to the host. On kernels with
+ * CONFIG_PREEMPT_COUNT this was already the case inside a probe handler.
+ *
+ * FFI_EXEC is the exception to "doesn't sleep": it calls whatever kernel
+ * function the host names, and that function must not sleep;
+ * portal_check_slept() reports it if it does. igloo_kzalloc(), which the
+ * host calls for kffi arguments, allocates atomically inside an atomic call.
+ *
+ * OSI_PROC reads another task's mm under its task_lock, which it only tries
+ * here (portal_task_mm_peek()), so it never waits on it or drops an mm.
  */
 static bool portal_op_atomic_ok(int op)
 {
@@ -240,8 +273,8 @@ static bool handle_post_memregion(portal_region *mem_region, bool atomic){
     if (handler && atomic && !portal_op_atomic_ok(op)) {
         long n = atomic_long_inc_return(&portal_atomic_refused);
 
-        pr_err_ratelimited("igloo: portal op %d refused: it may sleep and the call came from a probe handler; %ld refused so far\n",
-                           op, n);
+        pr_err_ratelimited("igloo: portal op %s (%d) refused: it may sleep and the call came from a probe handler; %ld refused so far\n",
+                           portal_op_name(op), op, n);
         mem_region->header.op = HYPER_RESP_READ_FAIL;
     } else if (handler) {
         if (atomic)
@@ -266,8 +299,9 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
 /*
  * Context switches of the current task, voluntary or not. Probe handlers run
  * with preemption off, so for an atomic call this only moves if an op handler
- * slept (or, on kernels without CONFIG_PREEMPT_COUNT, reached a might_sleep()
- * that rescheduled).
+ * slept, called cond_resched(), or, on CONFIG_PREEMPT_VOLUNTARY kernels
+ * without CONFIG_PREEMPT_COUNT (the powerpc64 6.13 cells), reached a
+ * might_sleep(), which is a cond_resched() there.
  */
 static inline unsigned long portal_switch_count(void)
 {
@@ -278,9 +312,12 @@ static inline unsigned long portal_switch_count(void)
  * An op that schedules from a probe handler leaves this CPU's current_kprobe
  * set while other tasks run. They then see kprobe_running(), so their probe
  * hits are missed, which on powerpc64 can loop a task in the kretprobe
- * trampoline forever (igloo_driver#130). The kernel only catches this with
- * CONFIG_DEBUG_ATOMIC_SLEEP, so check here on every kernel, name the op, and
- * count it.
+ * trampoline forever (igloo_driver#130). Kernels with CONFIG_PREEMPT_COUNT
+ * report a real sleep under the call's preempt_disable() as "scheduling while
+ * atomic"; without it (every 4.10 cell and most 6.13 release cells) nothing
+ * does, and a cond_resched() isn't reported anywhere. So check here on every
+ * kernel, name the op, and count it. The WARN's stack is this function's,
+ * not the sleeper's; the op name says where to look.
  */
 static void portal_check_slept(unsigned long num, int op, unsigned long before)
 {
@@ -289,9 +326,9 @@ static void portal_check_slept(unsigned long num, int op, unsigned long before)
     if (likely(portal_switch_count() == before))
         return;
     n = atomic_long_inc_return(&portal_atomic_slept);
-    pr_err_ratelimited("igloo: portal op %d scheduled during probe-context call %s (%#lx); %ld so far\n",
-                       op, portal_call_name(num), num, n);
-    WARN_ONCE(1, "igloo: portal op %d slept in probe context\n", op);
+    pr_err_ratelimited("igloo: portal op %s (%d) scheduled during probe-context call %s (%#lx); %ld so far\n",
+                       portal_op_name(op), op, portal_call_name(num), num, n);
+    WARN_ONCE(1, "igloo: portal op %s (%d) slept in probe context\n", portal_op_name(op), op);
 }
 
 /*
@@ -330,7 +367,8 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
                           unsigned long arg2, bool atomic)
 {
     unsigned long ret, page = 0;
-    bool from_slot = false;
+    struct portal_cpu_slots *slots = NULL;
+    int slot = -1;
     portal_region *region;
     igloo_pr_debug("IGLOO: igloo_portal entry num=%lu arg1=%lx arg2=%lx\n", num, arg1, arg2);
 
@@ -344,24 +382,28 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
     }
 
     if (atomic) {
-        struct portal_cpu_slots *slots;
-        unsigned int d;
+        unsigned int d, i;
 
         /*
          * Pin the CPU for the whole call (probe handlers already run with
-         * preemption off). The depth counter is bumped with a per-CPU op that
-         * is safe against interrupts, so a nested call on this CPU always
-         * gets a different slot, and calls unwind in order.
+         * preemption off). Slots are claimed with atomic bit ops, which are
+         * safe against interrupts, so a nested call on this CPU always gets
+         * a different slot. See struct portal_cpu_slots for why the release
+         * goes through the saved pointer.
          */
         preempt_disable();
-        d = this_cpu_inc_return(portal_slots.depth) - 1;
         slots = this_cpu_ptr(&portal_slots);
-        if (unlikely(d + 1 > READ_ONCE(portal_max_depth)))
-            portal_note_depth(d + 1);
-        if (d < portal_usable_slots() && slots->page[d]) {
-            page = slots->page[d];
-            from_slot = true;
-        } else {
+        d = atomic_inc_return(&slots->depth);
+        if (unlikely(d > READ_ONCE(portal_max_depth)))
+            portal_note_depth(d);
+        for (i = 0; i < portal_usable_slots(); i++) {
+            if (slots->page[i] && !test_and_set_bit(i, &slots->busy)) {
+                slot = i;
+                page = slots->page[i];
+                break;
+            }
+        }
+        if (slot < 0) {
             atomic_long_inc(&portal_slot_overflow);
             /* __GFP_NOWARN: the counter and warning below replace the
              * allocator's stack dump, which would come from a probe handler. */
@@ -413,11 +455,13 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
     }
 
     igloo_pr_debug("IGLOO: igloo_portal exit ret=%lu\n", ret);
-    if (!from_slot)
+    if (slot < 0)
         free_page(page);
+    else
+        clear_bit(slot, &slots->busy);
 out:
     if (atomic) {
-        this_cpu_dec(portal_slots.depth);
+        atomic_dec(&slots->depth);
         preempt_enable();
     }
     return ret;
@@ -438,7 +482,7 @@ bool igloo_portal_context_atomic(void)
     if (preempt_count())
         return true;
 #endif
-    return this_cpu_read(portal_slots.depth) != 0;
+    return atomic_read(&raw_cpu_ptr(&portal_slots)->depth) != 0;
 }
 
 int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
