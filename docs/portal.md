@@ -88,16 +88,16 @@ They group into the following families.
 
 | Op | Purpose |
 |---|---|
-| `read` | Read raw bytes from a target address (kernel or, with `pid`, a process). |
-| `write` | Write raw bytes to a target address. |
+| `read` | Read raw bytes from a kernel address or the current process. |
+| `write` | Write raw bytes to a kernel address or the current process. |
 | `read_str` | Read a NUL-terminated string. |
 | `read_ptr_array` | Read an array of pointers (e.g. `argv`/`envp` vectors). |
 | `dump` | Bulk-dump a memory range. |
 | `copy_buf_guest` | Copy a host-provided buffer into guest memory. |
 
 Implemented in `portal_mem.c` / `portal_dump.c`. The helper
-`get_target_task_mm()` safely pins the target process's `mm` for cross-process
-reads (see {doc}`api/portal_api`).
+`get_target_task_mm()` safely pins a target process's `mm`; the OSI ops use it
+(see {doc}`api/portal_api`).
 
 ### OS introspection (OSI)
 
@@ -120,7 +120,7 @@ and rendered in {doc}`api/types_api`.
 
 | Op | Purpose |
 |---|---|
-| `read_file` | Read a file from the guest filesystem by path. |
+| `read_file` | Read a file from the guest filesystem by path. At end of file it answers `HYPER_RESP_READ_OK` with size 0; `HYPER_RESP_READ_FAIL` means the open or read failed. |
 | `write_file` | Write a file to the guest filesystem. |
 
 Implemented in `portal_fs.c`.
