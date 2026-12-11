@@ -266,8 +266,8 @@ static bool portal_op_atomic_ok(int op)
     case HYPER_OP_READ_PROCENV:
         return true;
     case HYPER_OP_TRAMP_GENERATE:
-        /* an atomic counter, where the trampolines are direct stubs */
-        return !portal_tramp_generate_may_sleep();
+        /* an atomic counter: the trampolines are direct stubs */
+        return true;
     default:
         return false;
     }

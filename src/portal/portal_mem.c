@@ -150,9 +150,8 @@ struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_current
 
 /*
  * copy_{to,from}_user for a portal op. A portal call can come from a probe
- * handler (the kprobes API, kretprobes, the exit and signal hooks, a
- * trampoline that fell back to a kprobe), where IRQs are off or preemption
- * is disabled. A user access that needs a page fault there must fail, not be
+ * handler (the kprobes API, kretprobes, the exit and signal hooks), where
+ * IRQs are off or preemption is disabled. A user access that needs a page fault there must fail, not be
  * serviced: with preempt counting the kernel already refuses the fault, but
  * without it (PREEMPT_NONE, e.g. armel 4.10) the fault handler runs and can
  * sleep with IRQs off, e.g. ext4_page_mkwrite on a shared file page hits
