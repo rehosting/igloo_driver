@@ -157,8 +157,7 @@ void handle_op_osi_proc(portal_region *mem_region)
      * probe handlers.
      */
     if (portal_task_mm_peek(task, &mm, &locked)) {
-        igloo_debug_osi("igloo: OSI_PROC: pid %d's task_lock is busy in a probe-context call\n", task->pid);
-        mem_region->header.op = HYPER_RESP_READ_FAIL;
+        portal_op_would_block(mem_region, HYPER_OP_OSI_PROC);
         goto cleanup;
     }
 

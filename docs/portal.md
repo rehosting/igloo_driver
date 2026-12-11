@@ -199,3 +199,17 @@ These are defined alongside the operations in `portal_types.h`:
 | `HYPER_RESP_READ_NUM` | Numeric result returned in the header. |
 | `HYPER_RESP_WRITE_OK` | Write completed. |
 | `HYPER_RESP_WRITE_FAIL` | Write failed / invalid operation. |
+| `HYPER_RESP_WOULDBLOCK` | Not run: the call came from a probe handler and the op may sleep (see below). Sent only to a host that set `HYPER_OPF_WOULDBLOCK_OK`. |
+
+## Ops from probe handlers
+
+Kprobe, kretprobe, ftrace and fprobe handlers can't sleep, so a portal call
+made from one (an *atomic* call) runs only the ops that never sleep
+(`portal_op_atomic_ok()` in `portal.c`).
+
+An op that is not run is counted in the `portal_atomic_refused` module
+parameter and named in a ratelimited kernel message. The host gets
+`HYPER_RESP_WOULDBLOCK` if it ORed `HYPER_OPF_WOULDBLOCK_OK` into the op word
+of the request, and `HYPER_RESP_READ_FAIL` otherwise. A host should set the
+flag only when the ISF's `HYPER_OP` enum has `HYPER_RESP_WOULDBLOCK`; older
+drivers reject an op word with the flag set.

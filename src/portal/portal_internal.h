@@ -58,6 +58,13 @@ struct task_struct *get_target_task_by_id(portal_region *mem_region);
 struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_current);
 
 /*
+ * Refuse (the rest of) an op because the call came from a probe handler:
+ * HYPER_RESP_WOULDBLOCK to a host that understands it, READ_FAIL otherwise.
+ * Only for use while igloo_portal_context_atomic().
+ */
+void portal_op_would_block(portal_region *mem_region, int op);
+
+/*
  * The mm of @task, to read its fields (not its memory), without taking a
  * reference, which an atomic caller could end up dropping last (mmput()
  * sleeps). NULL for kernel threads and tasks past exit_mm().
