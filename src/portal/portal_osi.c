@@ -548,40 +548,18 @@ void handle_op_osi_mappings(portal_region *mem_region)
     igloo_debug_osi("igloo: Starting VMA scan, skipping first %d entries\n", skip_count);
 
     // Iterate through the process memory mappings
-#if defined(mmap_read_lock_killable)
-    if (mmap_read_lock_killable(mm)) {
-        mem_region->header.size = (sizeof(__le64) * 2);
-        mem_region->header.op = (HYPER_RESP_READ_FAIL);
-        mmput(mm);
-        return;
-    }
+    /*
+     * mmap_read_lock() exists from 5.8, when mmap_sem was renamed mmap_lock.
+     * This was an #if defined(mmap_read_lock_killable) chain, but those are
+     * functions, not macros, so every kernel took the plain down_read()
+     * fallback. Keep that (non-killable) behaviour, through the wrapper.
+     */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
+    mmap_read_lock(mm);
     #define IGLOO_MMAP_UNLOCK(mm) mmap_read_unlock(mm)
-#elif defined(down_read_killable)
-    #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0)
-        if (down_read_killable(&mm->mmap_lock)) {
-            mem_region->header.size = (sizeof(__le64) * 2);
-            mem_region->header.op = (HYPER_RESP_READ_FAIL);
-            mmput(mm);
-            return;
-        }
-        #define IGLOO_MMAP_UNLOCK(mm) up_read(&mm->mmap_lock)
-    #else
-        if (down_read_killable(&mm->mmap_sem)) {
-            mem_region->header.size = (sizeof(__le64) * 2);
-            mem_region->header.op = (HYPER_RESP_READ_FAIL);
-            mmput(mm);
-            return;
-        }
-        #define IGLOO_MMAP_UNLOCK(mm) up_read(&mm->mmap_sem)
-    #endif
 #else
-    #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0)
-        down_read(&mm->mmap_lock);
-        #define IGLOO_MMAP_UNLOCK(mm) up_read(&mm->mmap_lock)
-    #else
-        down_read(&mm->mmap_sem);
-        #define IGLOO_MMAP_UNLOCK(mm) up_read(&mm->mmap_sem)
-    #endif
+    down_read(&mm->mmap_sem);
+    #define IGLOO_MMAP_UNLOCK(mm) up_read(&mm->mmap_sem)
 #endif
 
 #ifdef VMA_ITERATOR
