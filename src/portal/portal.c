@@ -4,6 +4,7 @@
 #include <linux/wait.h>
 #include <linux/sched.h>
 #include <linux/moduleparam.h>
+#include <linux/uaccess.h>
 #include "portal_op_list.h"
 #include <linux/netdevice.h>
 #include <net/net_namespace.h>
@@ -74,6 +75,8 @@ static DEFINE_PER_CPU(struct portal_cpu_slots, portal_slots);
 
 static atomic_long_t portal_dropped = ATOMIC_LONG_INIT(0);
 static atomic_long_t portal_slot_overflow = ATOMIC_LONG_INIT(0);
+static atomic_long_t portal_atomic_slept = ATOMIC_LONG_INIT(0);
+static atomic_long_t portal_atomic_refused = ATOMIC_LONG_INIT(0);
 static unsigned long portal_max_depth;
 static unsigned long portal_reserve_pages;
 
@@ -93,6 +96,10 @@ module_param_cb(portal_dropped, &portal_counter_ops, &portal_dropped, 0444);
 MODULE_PARM_DESC(portal_dropped, "portal calls dropped because no region page could be had");
 module_param_cb(portal_slot_overflow, &portal_counter_ops, &portal_slot_overflow, 0444);
 MODULE_PARM_DESC(portal_slot_overflow, "atomic portal calls that found every per-CPU slot in use and fell back to GFP_ATOMIC");
+module_param_cb(portal_atomic_slept, &portal_counter_ops, &portal_atomic_slept, 0444);
+MODULE_PARM_DESC(portal_atomic_slept, "portal ops that scheduled while handling a probe-context call (a driver bug)");
+module_param_cb(portal_atomic_refused, &portal_counter_ops, &portal_atomic_refused, 0444);
+MODULE_PARM_DESC(portal_atomic_refused, "portal ops refused because they may sleep and the call came from a probe handler");
 module_param(portal_max_depth, ulong, 0444);
 MODULE_PARM_DESC(portal_max_depth, "deepest nesting of atomic portal calls seen on one CPU");
 module_param(portal_reserve_pages, ulong, 0444);
@@ -172,8 +179,37 @@ static const portal_op_handler op_handlers[] = {
 #undef X
 };
 
+/*
+ * Ops a probe-context (atomic) call may run: they don't allocate with
+ * GFP_KERNEL, take a sleeping lock or call into the VFS. They run with page
+ * faults disabled, so a user access to a page that isn't present fails
+ * instead of sleeping in the fault handler. FFI_EXEC calls whatever the host
+ * names; igloo_kzalloc(), which the host calls for kffi arguments, allocates
+ * atomically inside an atomic call. Every other op is refused: it gets a FAIL
+ * response, portal_atomic_refused counts it, and a ratelimited message names
+ * it.
+ */
+static bool portal_op_atomic_ok(int op)
+{
+    switch (op) {
+    case HYPER_OP_READ:
+    case HYPER_OP_WRITE:
+    case HYPER_OP_READ_STR:
+    case HYPER_OP_READ_PTR_ARRAY:
+    case HYPER_OP_OSI_PROC:
+    case HYPER_OP_OSI_PROC_HANDLES:
+    case HYPER_OP_OSI_PROC_ALL:
+    case HYPER_OP_KALLSYMS_LOOKUP:
+    case HYPER_OP_FFI_EXEC:
+    case HYPER_OP_WRITE_LAST:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // bool -> was any work done?
-static bool handle_post_memregion(portal_region *mem_region){
+static bool handle_post_memregion(portal_region *mem_region, bool atomic){
     int op;
     portal_op_handler handler;
     // Get the operation code
@@ -201,8 +237,18 @@ static bool handle_post_memregion(portal_region *mem_region){
 
     // Execute the handler if it exists
     igloo_pr_debug( "igloo: Handling operation: %d\n", op);
-    if (handler) {
+    if (handler && atomic && !portal_op_atomic_ok(op)) {
+        long n = atomic_long_inc_return(&portal_atomic_refused);
+
+        pr_err_ratelimited("igloo: portal op %d refused: it may sleep and the call came from a probe handler; %ld refused so far\n",
+                           op, n);
+        mem_region->header.op = HYPER_RESP_READ_FAIL;
+    } else if (handler) {
+        if (atomic)
+            pagefault_disable();
         handler(mem_region);
+        if (atomic)
+            pagefault_enable();
         /* WRITE_LAST is the host's last op: no reply, end the loop. */
         if (op == HYPER_OP_WRITE_LAST)
             return false;
@@ -216,6 +262,37 @@ static bool handle_post_memregion(portal_region *mem_region){
 
 static int __igloo_portal(unsigned long num, unsigned long arg1,
                           unsigned long arg2, bool atomic);
+
+/*
+ * Context switches of the current task, voluntary or not. Probe handlers run
+ * with preemption off, so for an atomic call this only moves if an op handler
+ * slept (or, on kernels without CONFIG_PREEMPT_COUNT, reached a might_sleep()
+ * that rescheduled).
+ */
+static inline unsigned long portal_switch_count(void)
+{
+    return current->nvcsw + current->nivcsw;
+}
+
+/*
+ * An op that schedules from a probe handler leaves this CPU's current_kprobe
+ * set while other tasks run. They then see kprobe_running(), so their probe
+ * hits are missed, which on powerpc64 can loop a task in the kretprobe
+ * trampoline forever (igloo_driver#130). The kernel only catches this with
+ * CONFIG_DEBUG_ATOMIC_SLEEP, so check here on every kernel, name the op, and
+ * count it.
+ */
+static void portal_check_slept(unsigned long num, int op, unsigned long before)
+{
+    long n;
+
+    if (likely(portal_switch_count() == before))
+        return;
+    n = atomic_long_inc_return(&portal_atomic_slept);
+    pr_err_ratelimited("igloo: portal op %d scheduled during probe-context call %s (%#lx); %ld so far\n",
+                       op, portal_call_name(num), num, n);
+    WARN_ONCE(1, "igloo: portal op %d slept in probe context\n", op);
+}
 
 /*
  * Run the host's queued work (probe and hook registrations, trampoline
@@ -318,12 +395,21 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
     memset(&region->header, 0, sizeof(region_header));
 
     for (;;) {
+        unsigned long switches = 0;
+        bool more;
+        int op;
+
         // Make the hypercall to get the next operation from the hypervisor
         ret = igloo_hypercall4(num, arg1, arg2, (unsigned long) region, region->header.op);
+        op = region->header.op;
+        if (atomic)
+            switches = portal_switch_count();
+        more = handle_post_memregion(region, atomic);
+        if (atomic)
+            portal_check_slept(num, op, switches);
         // if no responses -> break
-        if (!handle_post_memregion(region)) {
+        if (!more)
             break;
-        }
     }
 
     igloo_pr_debug("IGLOO: igloo_portal exit ret=%lu\n", ret);
