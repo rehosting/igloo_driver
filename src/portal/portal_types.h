@@ -35,7 +35,7 @@ enum portal_type {
 
 typedef struct {
     uint32_t op;          // operation type
-    uint32_t pid;         // process ID (if relevant)
+    uint32_t pid;         // target process for the OSI/per-task ops (CURRENT_PID_NUM = current); memory ops ignore it
     uint64_t addr;        // address
     uint64_t size;        // size
 } region_header;

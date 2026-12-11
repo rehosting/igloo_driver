@@ -26,7 +26,7 @@ fills the rest of the page:
 ```c
 typedef struct {
     uint32_t op;    // operation type (HYPER_OP_* / HYPER_RESP_*)
-    uint32_t pid;   // process ID, if the op targets a process (CURRENT_PID_NUM = current)
+    uint32_t pid;   // target process for the OSI/per-task ops (CURRENT_PID_NUM = current); memory ops ignore it
     uint64_t addr;  // address or primary parameter
     uint64_t size;  // size or secondary parameter
 } region_header;
@@ -95,9 +95,10 @@ They group into the following families.
 | `dump` | Bulk-dump a memory range. |
 | `copy_buf_guest` | Copy a host-provided buffer into guest memory. |
 
-Implemented in `portal_mem.c` / `portal_dump.c`. The helper
-`get_target_task_mm()` safely pins a target process's `mm`; the OSI ops use it
-(see {doc}`api/portal_api`).
+Implemented in `portal_mem.c` / `portal_dump.c`. They act on a kernel address
+or the current process and ignore the header's `pid`. The helper
+`get_target_task_mm()` in `portal_osi.c` safely pins a target process's `mm`
+for the OSI ops (see {doc}`api/portal_api`).
 
 ### OS introspection (OSI)
 

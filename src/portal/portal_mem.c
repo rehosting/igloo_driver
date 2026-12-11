@@ -4,11 +4,6 @@
 #include <linux/thread_info.h>  /* For test_thread_flag */
 #include <linux/compat.h>        /* For CONFIG_COMPAT */
 #include <linux/version.h>
-#include <linux/pid_namespace.h>  /* For init_pid_ns / find_pid_ns */
-#include <linux/sched.h>          /* task_struct; get_task_mm/mmput (<4.11) */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,11,0)
-#include <linux/sched/mm.h>       /* get_task_mm / mmput (>=4.11) */
-#endif
 
 /* Helper function to determine if an address is in kernel space */
 bool igloo_is_kernel_addr(unsigned long addr)
@@ -81,71 +76,6 @@ static long igloo_kernel_write_nofault(void *dst, const void *src, size_t size)
 #else
     return probe_kernel_write(dst, src, size);
 #endif
-}
-
-/*
- * Returns the target task with a reference held (get_task_struct), or NULL.
- * Every caller must put_task_struct() the result on all paths.
- */
-struct task_struct *get_target_task_by_id(portal_region* mem_region)
-{
-    pid_t target_pid = (pid_t)(mem_region->header.pid);
-    struct task_struct *task;
-    // If addr is 0, use current process, otherwise find process by PID
-    if (target_pid == CURRENT_PID_NUM) {
-        igloo_pr_debug("igloo: Using current task (pid=%d)\n", current->pid);
-        task = current;
-        get_task_struct(task);
-    } else {
-        igloo_pr_debug("igloo: Looking for task with pid=%d\n", target_pid);
-        /*
-         * Look up in init_pid_ns (the global / "root" PID namespace), not in
-         * `current`'s namespace via find_vpid(). Callers pass us pid values
-         * sourced from task_struct.pid (e.g. handle_op_osi_proc emits
-         * real_parent->pid as proc.ppid), which are always init-namespace
-         * (global) PIDs. find_vpid() interprets the number as a *virtual*
-         * pid in current's NS, which silently fails when current is in a
-         * child PID NS
-         */
-        rcu_read_lock();
-        task = pid_task(find_pid_ns(target_pid, &init_pid_ns), PIDTYPE_PID);
-        if (task)
-            get_task_struct(task);
-        rcu_read_unlock();
-    }
-    return task;
-}
-
-struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_current)
-{
-    pid_t target_pid = (pid_t)(mem_region->header.pid);
-    struct task_struct *task;
-    struct mm_struct *mm = NULL;
-
-    /*
-     * Callers that only need the mm should use this rather than
-     * get_target_task_by_id() + task->mm. Reading task->mm directly and then
-     * calling access_remote_vm() could fault -- the mm may be a
-     * kernel-thread/exiting mm, or get reaped mid access (observed: access_remote_vm -> down_read on a stale mmap lock ->
-     * kernel Oops that panics init on the kill/signal path). Mirror fs/proc:
-     * hold rcu across both the pid lookup and get_task_mm(), which pins the mm
-     * (mm_users ref) and returns NULL for kernel threads / already-exited tasks.
-     * get_task_mm() only takes task_lock (a spinlock) and does not sleep, so it
-     * is safe inside the rcu read-side critical section. The returned mm stays
-     * live until the caller's mmput().
-     */
-    rcu_read_lock();
-    if (target_pid == CURRENT_PID_NUM)
-        task = current;
-    else
-        task = pid_task(find_pid_ns(target_pid, &init_pid_ns), PIDTYPE_PID);
-    if (task) {
-        if (is_current)
-            *is_current = (task == current);
-        mm = get_task_mm(task);
-    }
-    rcu_read_unlock();
-    return mm;
 }
 
 void handle_op_read(portal_region *mem_region)
