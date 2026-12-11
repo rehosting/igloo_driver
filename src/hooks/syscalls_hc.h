@@ -51,6 +51,36 @@ struct value_filter {
     u32 pattern_len;                 /* Length of string pattern */
 };
 
+/*
+ * Guest-built log rows.
+ *
+ * A logging hook (syscall_hook.log_row) gets, with each event, the strings the
+ * host's syscall logger would otherwise collect with several portal round
+ * trips: the process name, one rendered string per argument, and the return
+ * value. How to render each argument is the host's choice: it sends one
+ * struct syscall_log_spec per syscall name (HYPER_OP_SYSCALL_LOG_SPEC), the
+ * first time it sees an event for that name without one.
+ *
+ * Row layout: NUL-separated, latin-1 bytes as read from the guest:
+ *   procname \0 arg0 \0 ... arg(nargs-1) \0 retval
+ */
+enum syscall_log_kind {
+    SYSCALL_LOG_INT = 0,        /* "<pre>0x<hex>" */
+    SYSCALL_LOG_FD,             /* "<pre>0x<hex>(<path>|[???])" */
+    SYSCALL_LOG_STR,            /* "<pre>[NULL]" or "<pre>0x<hex>(\"<string>\")" */
+    SYSCALL_LOG_STRV,           /* "<pre>[NULL]" or "<pre>0x<hex>([<repr>, ...])" */
+    SYSCALL_LOG_PTR,            /* "<pre>[NULL]" or "<pre>0x<hex><suf>" */
+    SYSCALL_LOG_UNSUPPORTED,    /* the host renders this syscall itself */
+};
+
+enum syscall_log_row_status {
+    SYSCALL_LOG_ROW_NONE = 0,   /* not a logging hook (or old driver) */
+    SYSCALL_LOG_ROW_OK,         /* log_row holds the row */
+    SYSCALL_LOG_ROW_NOSPEC,     /* no spec for this syscall name yet */
+    SYSCALL_LOG_ROW_FALLBACK,   /* could not render exactly; host does it */
+    SYSCALL_LOG_ROW_PENDING,    /* internal: requested, not built yet */
+};
+
 /* Syscall hook structure */
 struct syscall_hook {
     bool enabled;                                   /* Is this hook enabled? */
@@ -79,6 +109,10 @@ struct syscall_hook {
     
     /* Return value filtering with complex comparisons */
     struct value_filter retval_filter;              /* Return value filter */
+
+    /* Build the syscall's log row in the guest and pass it with the event
+     * (syscall_event.log_row; see portal_syscall_log.c). */
+    bool log_row;
 };
 
 struct syscall_event {
@@ -96,7 +130,39 @@ struct syscall_event {
     u32 argc;                          /* Number of arguments */
     bool skip_syscall;                 /* Flag to skip syscall execution */
     char syscall_name[SYSCALL_NAME_MAX_LEN]; /* Name of syscall (embedded in structure) */
+    /* Guest-built log row (hooks with log_row set; see portal_syscall_log.c).
+     * log_row points at log_row_len bytes of kernel memory, valid only
+     * during this event's hypercall. */
+    char *log_row;
+    u32 log_row_len;
+    enum syscall_log_row_status log_row_status;
 };
+
+#define SYSCALL_LOG_PRE_MAX 32
+#define SYSCALL_LOG_SUF_MAX 64
+#define SYSCALL_LOG_ROW_MAX 8192
+#define SYSCALL_LOG_STR_MAX 4072    /* the host's read_str cap */
+#define SYSCALL_LOG_STRV_MAX 20     /* the host logger's argv/envp cap */
+
+struct syscall_log_spec {
+    char name[SYSCALL_NAME_MAX_LEN];             /* syscall_event.syscall_name */
+    u32 nargs;
+    enum syscall_log_kind kinds[IGLOO_SYSCALL_MAXARGS];
+    char pre[IGLOO_SYSCALL_MAXARGS][SYSCALL_LOG_PRE_MAX];  /* e.g. "fd=" */
+    char suf[IGLOO_SYSCALL_MAXARGS][SYSCALL_LOG_SUF_MAX];  /* e.g. "(stat)" */
+};
+
+struct syscall_log_row {
+    char *buf;
+    u32 len;
+    u32 status;
+    long retval;
+    bool built;
+};
+
+void syscall_log_row_build(struct syscall_log_row *row, const char *normsc,
+                           u32 name_hash, const struct syscall_event *ev);
+void syscall_log_row_free(struct syscall_log_row *row);
 
 /* Structure to track registered syscall hooks */
 struct kernel_syscall_hook {
