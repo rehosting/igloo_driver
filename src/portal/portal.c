@@ -404,11 +404,17 @@ int igloo_portal_fault(unsigned long num, unsigned long arg1, unsigned long arg2
 int igloo_portal_init(void)
 {
     portal_slots_init();
-    portal_bounce = (struct portal_bounce *)__get_free_pages(GFP_KERNEL,
-                                                             get_order(PORTAL_BOUNCE_BYTES));
+    /*
+     * Linear-map memory, not vmalloc: the host writes it through whichever
+     * page tables are current, and vmalloc mappings reach other tasks' page
+     * tables lazily on some arches (32-bit ARM, older riscv). Physically
+     * contiguous and page aligned; alloc_pages_exact gives back the pages
+     * past the 17 that __get_free_pages' power-of-two order would keep.
+     */
+    portal_bounce = alloc_pages_exact(PORTAL_BOUNCE_BYTES, GFP_KERNEL);
     if (portal_bounce) {
         portal_bounce->owner = 0;
-        portal_bounce->size = PORTAL_BOUNCE_BYTES - sizeof(*portal_bounce);
+        portal_bounce->size = PORTAL_BOUNCE_DATA;
     }
     igloo_hypercall2(IGLOO_HYPER_REGISTER_MEM_REGION, (unsigned long) PAGE_SIZE - sizeof(region_header),
                      (unsigned long) portal_bounce);
