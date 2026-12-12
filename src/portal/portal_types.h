@@ -18,7 +18,23 @@ enum HYPER_OP {
     HYPER_RESP_WRITE_OK,
     HYPER_RESP_WRITE_FAIL,
     HYPER_RESP_READ_NUM,
+    /*
+     * The op was not run: the call came from a probe handler, which must not
+     * sleep, and the op may (or, for a lock it only tries, would have to
+     * wait). Sent only to a host that set HYPER_OPF_WOULDBLOCK_OK in the op
+     * word; other hosts get HYPER_RESP_READ_FAIL, as before.
+     */
+    HYPER_RESP_WOULDBLOCK,
     HYPER_RESP_MAX,
+
+    /*
+     * Flag the host ORs into the op word of a request: "I understand
+     * HYPER_RESP_WOULDBLOCK". A host sets it only if this enum has
+     * HYPER_RESP_WOULDBLOCK in the ISF, so a driver that predates it never
+     * sees the bit, and the driver sends WOULDBLOCK only to a host that set
+     * it. Not an op: the dispatcher strips it before the op is looked up.
+     */
+    HYPER_OPF_WOULDBLOCK_OK = 0x40000000,
 };
 
 enum portal_type {

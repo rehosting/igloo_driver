@@ -199,3 +199,29 @@ These are defined alongside the operations in `portal_types.h`:
 | `HYPER_RESP_READ_NUM` | Numeric result returned in the header. |
 | `HYPER_RESP_WRITE_OK` | Write completed. |
 | `HYPER_RESP_WRITE_FAIL` | Write failed / invalid operation. |
+| `HYPER_RESP_WOULDBLOCK` | Not run: the call came from a probe handler and the op may sleep (see below). Sent only to a host that set `HYPER_OPF_WOULDBLOCK_OK`. |
+
+## Ops from probe handlers
+
+Kprobe, kretprobe, ftrace and fprobe handlers can't sleep, so a portal call
+made from one (an *atomic* call) runs only the ops that never sleep, with page
+faults disabled: a user access to a page that isn't present, or a write to a
+copy-on-write or zero page, fails instead of waiting for it. `read` answers
+`HYPER_RESP_READ_PARTIAL` or `HYPER_RESP_READ_FAIL` and `write` answers
+`HYPER_RESP_WRITE_FAIL`. `write_last` has no reply, so its failure is counted in
+the `portal_write_last_failed` module parameter and logged in the guest
+instead; a host should not end a probe-context call with a user write it needs
+to know about.
+
+| Runs | Ops |
+|---|---|
+| Always | `read`, `write`, `write_last`, `read_str`, `read_ptr_array`, `osi_proc_handles`, `osi_proc_all`, `kallsyms_lookup`, `ffi_exec` (the called function must not sleep), `lookup_netdev`, `get_netdev_state`, `set_scope_enabled`, `set_portalcall_fastpath`, `copy_buf_guest` (`GFP_ATOMIC`), `tramp_generate` (on the architectures with direct trampolines) |
+| Partly | `osi_proc`: another task's mm fields only if its `task_lock` is free and the call is not from interrupt context. `read_procargs`, `read_procargv`, `read_procenv`: the current task only. |
+| Never | Everything else: VFS and file ops, probe and hook (un)registration, pseudofile and netdev creation, MTD, `exec`, `dump`, `osi_mappings`, `osi_proc_exe`, `read_fds`, `register_portalcall_magic`. |
+
+An op that is not run is counted in the `portal_atomic_refused` module
+parameter and named in a ratelimited kernel message. The host gets
+`HYPER_RESP_WOULDBLOCK` if it ORed `HYPER_OPF_WOULDBLOCK_OK` into the op word
+of the request, and `HYPER_RESP_READ_FAIL` otherwise. A host should set the
+flag only when the ISF's `HYPER_OP` enum has `HYPER_RESP_WOULDBLOCK`; older
+drivers reject an op word with the flag set.

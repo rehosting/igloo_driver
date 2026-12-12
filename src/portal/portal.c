@@ -6,6 +6,7 @@
 #include <linux/moduleparam.h>
 #include <linux/uaccess.h>
 #include "portal_op_list.h"
+#include "portal_tramp.h"
 #include <linux/netdevice.h>
 #include <net/net_namespace.h>
 
@@ -86,6 +87,7 @@ static atomic_long_t portal_dropped = ATOMIC_LONG_INIT(0);
 static atomic_long_t portal_slot_overflow = ATOMIC_LONG_INIT(0);
 static atomic_long_t portal_atomic_slept = ATOMIC_LONG_INIT(0);
 static atomic_long_t portal_atomic_refused = ATOMIC_LONG_INIT(0);
+static atomic_long_t portal_write_last_failed = ATOMIC_LONG_INIT(0);
 static unsigned long portal_max_depth;
 static unsigned long portal_reserve_pages;
 
@@ -109,6 +111,8 @@ module_param_cb(portal_atomic_slept, &portal_counter_ops, &portal_atomic_slept, 
 MODULE_PARM_DESC(portal_atomic_slept, "portal ops that scheduled while handling a probe-context call (a driver bug)");
 module_param_cb(portal_atomic_refused, &portal_counter_ops, &portal_atomic_refused, 0444);
 MODULE_PARM_DESC(portal_atomic_refused, "portal ops refused because they may sleep and the call came from a probe handler");
+module_param_cb(portal_write_last_failed, &portal_counter_ops, &portal_write_last_failed, 0444);
+MODULE_PARM_DESC(portal_write_last_failed, "WRITE_LAST writes that failed; WRITE_LAST has no reply, so the host is not told");
 module_param(portal_max_depth, ulong, 0444);
 MODULE_PARM_DESC(portal_max_depth, "deepest nesting of atomic portal calls seen on one CPU");
 module_param(portal_reserve_pages, ulong, 0444);
@@ -204,23 +208,26 @@ static const char *portal_op_name(int op)
 /*
  * Ops a probe-context (atomic) call may run: they don't allocate with
  * GFP_KERNEL, take a sleeping lock, call into the VFS or reach a
- * might_sleep(). Every other op is refused: it gets a FAIL response,
- * portal_atomic_refused counts it, and a ratelimited message names it.
+ * might_sleep(), and any spinlock they take on another task's behalf is only
+ * tried. Every other op is refused: see portal_op_would_block().
  *
  * They run with page faults disabled, so a user access to a page that isn't
  * present, or a write to a copy-on-write or zero page, fails instead of
  * sleeping in the fault handler: READ answers PARTIAL or FAIL, READ_STR and
- * READ_PTR_ARRAY stop short, WRITE answers WRITE_FAIL. WRITE_LAST has no
- * reply, so its failure is not reported to the host. On kernels with
- * CONFIG_PREEMPT_COUNT this was already the case inside a probe handler.
+ * READ_PTR_ARRAY stop short, WRITE answers WRITE_FAIL, and a failed
+ * WRITE_LAST, which has no reply, is counted in portal_write_last_failed. On
+ * kernels with CONFIG_PREEMPT_COUNT this was already the case inside a probe
+ * handler.
  *
  * FFI_EXEC is the exception to "doesn't sleep": it calls whatever kernel
  * function the host names, and that function must not sleep;
  * portal_check_slept() reports it if it does. igloo_kzalloc(), which the
  * host calls for kffi arguments, allocates atomically inside an atomic call.
  *
- * OSI_PROC reads another task's mm under its task_lock, which it only tries
- * here (portal_task_mm_peek()), so it never waits on it or drops an mm.
+ * Some of these refuse part of their work themselves, with
+ * portal_op_would_block(): OSI_PROC for another task whose task_lock is
+ * held (portal_task_mm_peek()), and READ_PROCARGS/ARGV/ENV for any task but
+ * current.
  */
 static bool portal_op_atomic_ok(int op)
 {
@@ -235,18 +242,62 @@ static bool portal_op_atomic_ok(int op)
     case HYPER_OP_KALLSYMS_LOOKUP:
     case HYPER_OP_FFI_EXEC:
     case HYPER_OP_WRITE_LAST:
+    /* RCU lookup and a per-CPU reference count */
+    case HYPER_OP_LOOKUP_NETDEV:
+    case HYPER_OP_GET_NETDEV_STATE:
+    /* a WRITE_ONCE */
+    case HYPER_OP_SET_SCOPE_ENABLED:
+    case HYPER_OP_SET_PORTALCALL_FASTPATH:
+    /* GFP_ATOMIC inside an atomic call */
+    case HYPER_OP_COPY_BUF_GUEST:
+    /* current only; the handler refuses other tasks */
+    case HYPER_OP_READ_PROCARGS:
+    case HYPER_OP_READ_PROCARGV:
+    case HYPER_OP_READ_PROCENV:
         return true;
+    case HYPER_OP_TRAMP_GENERATE:
+        /* an atomic counter, where the trampolines are direct stubs */
+        return !portal_tramp_generate_may_sleep();
     default:
         return false;
     }
 }
 
+/*
+ * Whether the host that sent the op being handled on this CPU understands
+ * HYPER_RESP_WOULDBLOCK. Only meaningful inside an atomic call, which runs
+ * with preemption off; handle_post_memregion() saves and restores it around
+ * each op, so a nested call on this CPU can't leave it wrong.
+ */
+static DEFINE_PER_CPU(bool, portal_host_wouldblock);
+
+/*
+ * Don't run (the rest of) an op because the call came from a probe handler.
+ * The host gets HYPER_RESP_WOULDBLOCK if it said it understands it and
+ * HYPER_RESP_READ_FAIL otherwise; portal_atomic_refused counts it either way,
+ * and a ratelimited message names the op.
+ */
+void portal_op_would_block(portal_region *mem_region, int op)
+{
+    long n = atomic_long_inc_return(&portal_atomic_refused);
+
+    pr_err_ratelimited("igloo: portal op %s (%d) refused: it may sleep and the call came from a probe handler; %ld refused so far\n",
+                       portal_op_name(op), op, n);
+    mem_region->header.size = 0;
+    mem_region->header.op = this_cpu_read(portal_host_wouldblock) ?
+                            HYPER_RESP_WOULDBLOCK : HYPER_RESP_READ_FAIL;
+}
+
 // bool -> was any work done?
 static bool handle_post_memregion(portal_region *mem_region, bool atomic){
     int op;
+    bool host_wb, saved_wb = false, more = true;
     portal_op_handler handler;
-    // Get the operation code
+    // Get the operation code, without the host's capability flag
     op = mem_region->header.op;
+    host_wb = op & HYPER_OPF_WOULDBLOCK_OK;
+    op &= ~HYPER_OPF_WOULDBLOCK_OK;
+    mem_region->header.op = op;
     if (op == HYPER_OP_NONE) {
 	    return false;
     }
@@ -268,27 +319,46 @@ static bool handle_post_memregion(portal_region *mem_region, bool atomic){
     // Get the handler for this operation
     handler = op_handlers[op];
 
+    if (atomic) {
+        saved_wb = this_cpu_read(portal_host_wouldblock);
+        this_cpu_write(portal_host_wouldblock, host_wb);
+    }
+
     // Execute the handler if it exists
     igloo_pr_debug( "igloo: Handling operation: %d\n", op);
     if (handler && atomic && !portal_op_atomic_ok(op)) {
-        long n = atomic_long_inc_return(&portal_atomic_refused);
-
-        pr_err_ratelimited("igloo: portal op %s (%d) refused: it may sleep and the call came from a probe handler; %ld refused so far\n",
-                           portal_op_name(op), op, n);
-        mem_region->header.op = HYPER_RESP_READ_FAIL;
+        portal_op_would_block(mem_region, op);
     } else if (handler) {
         if (atomic)
             pagefault_disable();
         handler(mem_region);
         if (atomic)
             pagefault_enable();
-        /* WRITE_LAST is the host's last op: no reply, end the loop. */
-        if (op == HYPER_OP_WRITE_LAST)
-            return false;
+        /*
+         * WRITE_LAST is the host's last op: no reply, end the loop. So the
+         * host never hears that it failed (from a probe handler: any page
+         * that needs a fault); count it and say so here instead.
+         */
+        if (op == HYPER_OP_WRITE_LAST) {
+            more = false;
+            if (mem_region->header.op == HYPER_RESP_WRITE_FAIL) {
+                long n = atomic_long_inc_return(&portal_write_last_failed);
+
+                pr_warn_ratelimited("igloo: portal WRITE_LAST of %llu bytes at %#llx failed%s; the host is not told; %ld so far\n",
+                                    (unsigned long long)mem_region->header.size,
+                                    (unsigned long long)mem_region->header.addr,
+                                    atomic ? " in a probe-context call (page faults disabled)" : "",
+                                    n);
+            }
+        }
     } else {
         igloo_pr_debug( "igloo: No handler for operation: %d\n", op);
         mem_region->header.op = HYPER_RESP_WRITE_FAIL;
     }
+    if (atomic)
+        this_cpu_write(portal_host_wouldblock, saved_wb);
+    if (!more)
+        return false;
     igloo_pr_debug( "igloo: Operation %d handled, result: %d\n", op, mem_region->header.op);
     return true;
 }
@@ -443,7 +513,7 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
 
         // Make the hypercall to get the next operation from the hypervisor
         ret = igloo_hypercall4(num, arg1, arg2, (unsigned long) region, region->header.op);
-        op = region->header.op;
+        op = region->header.op & ~HYPER_OPF_WOULDBLOCK_OK;
         if (atomic)
             switches = portal_switch_count();
         more = handle_post_memregion(region, atomic);
