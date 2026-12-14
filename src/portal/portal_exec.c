@@ -1,4 +1,6 @@
 #include "portal_internal.h"
+#include <linux/kmod.h>
+#include <linux/slab.h>
 
 /*
  * The blob is exe\0 argv..\0 \0 envp..\0 \0 \0, built by the host in
@@ -19,6 +21,8 @@
  *     and every argument was garbage. Failing with -ENAMETOOLONG says so.
  */
 #define EXEC_MAX_ARGS 15
+/* Longest exe path accepted, NUL included (the old stack buffer's size). */
+#define EXEC_MAX_PATH 256
 
 /* Next NUL-terminated string at @p, or NULL if it is not fully inside [p,end). */
 static char *exec_next(char *p, const char *end)
@@ -30,32 +34,54 @@ static char *exec_next(char *p, const char *end)
     return (q < end) ? q + 1 : NULL;
 }
 
+/*
+ * What the usermode helper runs from. call_usermodehelper_setup() keeps the
+ * path, argv and envp pointers it is given without copying them, and with
+ * UMH_NO_WAIT the helper reads them from a workqueue after this handler has
+ * returned. So none of them may point at this handler's stack or at the
+ * region page, which the next portal call reuses. They all live in one
+ * allocation, freed by exec_cleanup() when the kernel frees the
+ * subprocess_info (after the exec for UMH_NO_WAIT, after the wait otherwise,
+ * or on any error inside call_usermodehelper_exec()).
+ */
+struct exec_args {
+    char *argv[EXEC_MAX_ARGS + 1];
+    char *envp[EXEC_MAX_ARGS + 1];
+    char strings[];  /* copy of the blob: exe\0 argv..\0 \0 envp..\0 */
+};
+
+static void exec_cleanup(struct subprocess_info *info)
+{
+    kfree(info->data);
+}
+
 // Handler for executing a program from the kernel
 void handle_op_exec(portal_region *mem_region)
 {
-    char exe_path[256];
     char *base = (char *)PORTAL_DATA(mem_region);
     const char *end = base + CHUNK_SIZE;
     char *arg_buf, *env_buf, *next;
     char *argv[EXEC_MAX_ARGS + 1] = {0};
     char *envp[EXEC_MAX_ARGS + 1] = {0};
+    struct exec_args *args;
+    struct subprocess_info *info;
+    size_t used;
+    gfp_t gfp;
     int i;
     int ret;
     int wait_mode;
 
     // Read executable path (null-terminated), refusing one that does not fit
     next = exec_next(base, end);
-    if (!next || (size_t)(next - base) > sizeof(exe_path)) {
+    if (!next || (size_t)(next - base) > EXEC_MAX_PATH) {
         printk(KERN_WARNING "IGLOO: handle_op_exec: exe_path is unterminated or "
-               "longer than %zu bytes; refusing rather than running a "
-               "truncated path\n", sizeof(exe_path) - 1);
+               "longer than %d bytes; refusing rather than running a "
+               "truncated path\n", EXEC_MAX_PATH - 1);
         mem_region->header.size = -ENAMETOOLONG;
         mem_region->header.op = HYPER_RESP_READ_NUM;
         return;
     }
-    strncpy(exe_path, base, sizeof(exe_path) - 1);
-    exe_path[sizeof(exe_path) - 1] = '\0';
-    igloo_pr_debug("igloo: handle_op_exec: exe_path='%s'\n", exe_path);
+    igloo_pr_debug("igloo: handle_op_exec: exe_path='%s'\n", base);
 
     // Read arguments (null-separated, double-null terminated)
     arg_buf = next;
@@ -101,15 +127,40 @@ void handle_op_exec(portal_region *mem_region)
         return;
     }
 
-    igloo_pr_debug("igloo: handle_op_exec: exe='%s'\n", exe_path);
-
+    /*
+     * Every string parsed above ends (NUL included) before env_buf, so
+     * [base, env_buf) is all the helper needs. Copy it and rebase the
+     * pointers into the copy.
+     */
+    used = env_buf - base;
+    /* This op can run inside a probe-context (atomic) portal call. */
+    gfp = igloo_portal_context_atomic() ? GFP_ATOMIC : GFP_KERNEL;
+    args = kmalloc(sizeof(*args) + used, gfp);
+    if (!args) {
+        mem_region->header.size = -ENOMEM;
+        mem_region->header.op = HYPER_RESP_READ_NUM;
+        return;
+    }
+    memcpy(args->strings, base, used);
+    for (i = 0; i <= EXEC_MAX_ARGS; i++) {
+        args->argv[i] = argv[i] ? args->strings + (argv[i] - base) : NULL;
+        args->envp[i] = envp[i] ? args->strings + (envp[i] - base) : NULL;
+    }
 
     // Determine wait mode from mem_region->header.addr
     wait_mode = (mem_region->header.addr) ? UMH_WAIT_PROC : UMH_NO_WAIT;
 
-    // Execute the program
-    ret = call_usermodehelper(exe_path, argv, envp, wait_mode);
-    igloo_pr_debug("igloo: handle_op_exec: call_usermodehelper returned %d\n", ret);
+    info = call_usermodehelper_setup(args->strings, args->argv, args->envp,
+                                     gfp, NULL, exec_cleanup, args);
+    if (!info) {
+        kfree(args);
+        mem_region->header.size = -ENOMEM;
+        mem_region->header.op = HYPER_RESP_READ_NUM;
+        return;
+    }
+    /* From here the kernel owns args: exec_cleanup() frees it. */
+    ret = call_usermodehelper_exec(info, wait_mode);
+    igloo_pr_debug("igloo: handle_op_exec: call_usermodehelper_exec returned %d\n", ret);
 
     // Write result back
     mem_region->header.size = ret;
@@ -122,4 +173,3 @@ unterminated:
     mem_region->header.size = -EINVAL;
     mem_region->header.op = HYPER_RESP_READ_NUM;
 }
-
