@@ -100,6 +100,9 @@ static inline void portal_task_mm_unlock(struct task_struct *task, bool locked)
         task_unlock(task);
 }
 
+/* Looks up what the OSI ops need that isn't exported (portal_osi.c). */
+void portal_osi_init(void);
+
 // Generate handler prototypes
 #define X(lower, upper) void handle_op_##lower(portal_region *mem_region);
 PORTAL_OP_LIST

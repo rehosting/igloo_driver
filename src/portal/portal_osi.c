@@ -17,6 +17,8 @@
 #include <linux/fs_struct.h> // For task->fs and fs_struct layout
 #include <linux/cred.h>      // __task_cred
 #include <linux/rcupdate.h>
+#include <linux/kallsyms.h>
+#include <linux/seqlock.h>
 
 /* Compat helper for file inode access (changed ~5.15) */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
@@ -442,61 +444,123 @@ static struct file *portal_get_mm_exe_file(struct mm_struct *mm)
 #endif
 }
 
+/*
+ * d_path() never sleeps, but it can spin forever in a probe handler. It reads
+ * current->fs->root under current->fs->seq, then walks the path under
+ * mount_lock and rename_lock, and each of those read sections loops while a
+ * writer is in progress. If the probe interrupted that writer on this CPU,
+ * the writer can't finish until the handler returns, so the loop never ends.
+ * A writer on another CPU finishes on its own.
+ *
+ * So before d_path() in an atomic call, check that none of the three is
+ * being written (an even sequence). An odd one means a writer that may be
+ * the one we interrupted, and the op is refused instead. The check races
+ * only with writers that start after it on other CPUs, which d_path() waits
+ * out normally. d_path() also dereferences current->fs, which exit_fs()
+ * clears; that is checked in every context.
+ *
+ * mount_lock isn't exported; it is looked up once at init. Without it, an
+ * atomic call can't check it and refuses.
+ */
+static seqlock_t *portal_mount_lock;
+
+void portal_osi_init(void)
+{
+    portal_mount_lock = (seqlock_t *)kallsyms_lookup_name("mount_lock");
+    if (!portal_mount_lock)
+        pr_warn("igloo: mount_lock not found; probe-context calls won't resolve paths\n");
+}
+
+/* 0, -EWOULDBLOCK (atomic call, a writer may be ours) or -ENOENT (no fs). */
+static int portal_d_path_ok(void)
+{
+    struct fs_struct *fs = current->fs;
+
+    if (!fs)
+        return -ENOENT;
+    if (!igloo_portal_context_atomic())
+        return 0;
+    if (!portal_mount_lock ||
+        (raw_read_seqcount(&portal_mount_lock->seqcount) & 1) ||
+        (raw_read_seqcount(&rename_lock.seqcount) & 1) ||
+        (raw_read_seqcount(&fs->seq) & 1))
+        return -EWOULDBLOCK;
+    return 0;
+}
+
+/*
+ * d_path() into [buf, buf + buflen), with the result moved to buf, so no
+ * path buffer has to be allocated. Returns the length, or a negative errno
+ * (-ENAMETOOLONG when it doesn't fit).
+ */
+static int portal_d_path_at(const struct path *path, char *buf, int buflen)
+{
+    char *p = d_path(path, buf, buflen);
+    int len;
+
+    if (IS_ERR(p))
+        return PTR_ERR(p);
+    len = strlen(p);
+    memmove(buf, p, len + 1);
+    return len;
+}
+
 void handle_op_osi_proc_exe(portal_region *mem_region)
 {
     struct task_struct *task;
     struct mm_struct *mm = NULL;
     struct file *exe_file = NULL;
     char *data_buf = PORTAL_DATA(mem_region);
-    char *path;
-    size_t pathlen = 0;
+    bool locked = false;
+    int len, err;
+
+    data_buf[0] = '\0';
+    mem_region->header.size = 0;
+    mem_region->header.op = HYPER_RESP_READ_FAIL;
 
     task = get_target_task_by_id(mem_region);
-
-    // Check for NULL task immediately after getting it
     if (!task) {
         igloo_debug_osi("igloo: Handling HYPER_OP_OSI_PROC_EXE for NULL task\n");
-        mem_region->header.op = (HYPER_RESP_READ_FAIL);
-        goto cleanup;
+        return;
     }
-
-    // Now we can safely use task->pid
     igloo_debug_osi("igloo: Handling HYPER_OP_OSI_PROC_EXE for PID %d\n", task->pid);
 
-    mm = get_task_mm(task);
+    /*
+     * Take the exe file's reference while the mm can't go away (see
+     * portal_task_mm_peek()), instead of pinning the mm with get_task_mm():
+     * the mmput() that would follow can sleep. fput() doesn't; it defers the
+     * final release.
+     */
+    if (portal_task_mm_peek(task, &mm, &locked)) {
+        portal_op_would_block(mem_region, HYPER_OP_OSI_PROC_EXE);
+        goto out;
+    }
     if (mm)
         exe_file = portal_get_mm_exe_file(mm);
-    if (exe_file) {
-        char *path_buf = kmalloc(CHUNK_SIZE, GFP_KERNEL);
-        if (!path_buf) {
-            igloo_debug_osi("igloo: Failed to allocate memory for path buffer!\n");
-            mem_region->header.op = (HYPER_RESP_READ_FAIL);
-            goto cleanup;
-        }
-        path = d_path(&exe_file->f_path, path_buf, CHUNK_SIZE);
-        if (!IS_ERR(path)) {
-            strncpy(data_buf, path, CHUNK_SIZE-1);
-            data_buf[CHUNK_SIZE-1] = '\0';
-            pathlen = strlen(data_buf);
-            mem_region->header.op = (HYPER_RESP_READ_OK);
-        } else {
-            igloo_debug_osi("igloo: d_path failed on HYPER_OP_OSI_PROC_EXE!\n");
-            data_buf[0] = '\0';
-            mem_region->header.op = (HYPER_RESP_READ_FAIL);
-        }
-        kfree(path_buf);
-    } else {
+    portal_task_mm_unlock(task, locked);
+    if (!exe_file) {
         igloo_debug_osi("igloo: no mm or mm->exe_file HYPER_OP_OSI_PROC_EXE, not reading a user process?\n");
-        data_buf[0] = '\0';
-        mem_region->header.op = (HYPER_RESP_READ_FAIL);
+        goto out;
     }
 
-    mem_region->header.size = pathlen;
+    err = portal_d_path_ok();
+    if (err == -EWOULDBLOCK) {
+        portal_op_would_block(mem_region, HYPER_OP_OSI_PROC_EXE);
+        goto out;
+    }
+    len = err ? err : portal_d_path_at(&exe_file->f_path, data_buf, CHUNK_SIZE);
+    if (len < 0) {
+        igloo_debug_osi("igloo: d_path failed on HYPER_OP_OSI_PROC_EXE (%d)\n", len);
+        data_buf[0] = '\0';
+        goto out;
+    }
+    mem_region->header.size = len;
+    mem_region->header.op = HYPER_RESP_READ_OK;
 
-cleanup:
-    if (exe_file) fput(exe_file);
-    if (mm) mmput(mm);
-    if (task) put_task_struct(task);
+out:
+    if (exe_file)
+        fput(exe_file);
+    put_task_struct(task);
 }
 
 
@@ -939,63 +1003,138 @@ fail:
 }
 
 /*
- * Return the next open file at or after *fd with a reference held, or NULL.
- * The exported helper changed name and semantics over time:
- *   >= 6.13:       fget_task_next() (takes the reference, handles RCU itself)
- *   6.7 .. 6.12:   task_lookup_next_fdget_rcu() (takes the reference; caller
- *                  holds rcu_read_lock)
- *   6.1 .. 6.6:    task_lookup_next_fd_rcu() (no reference; caller holds
- *                  rcu_read_lock and takes it with get_file_rcu(), skipping a
- *                  file whose f_count already reached zero)
- * It exists in 6.0 but is not exported until 6.1; older kernels use the
- * fdtable walk under files->file_lock in read_fds instead.
+ * Lock @task's fd table: task_lock (task->files changes under it) and then
+ * files->file_lock. While file_lock is held no fd can be closed or replaced
+ * (close, dup2 and close_range all take it; fd_install only fills empty
+ * slots), so every file in the table stays referenced by the table and can
+ * be used without a reference of our own, and the fdtable can't be resized
+ * away. An atomic call only tries both locks, and not from interrupt context
+ * (neither is irq-safe), so a probe that hit inside either section on this
+ * CPU gets -EWOULDBLOCK instead of spinning on it.
+ *
+ * Returns 0 with both locks held, or with neither when *files is NULL (no
+ * fd table: a task past exit_files()).
  */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-static struct file *portal_fget_task_next(struct task_struct *task, unsigned int *fd)
+static int portal_lock_files(struct task_struct *task, struct files_struct **files)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
-    return fget_task_next(task, fd);
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
-    struct file *file;
+    bool atomic = igloo_portal_context_atomic();
 
-    rcu_read_lock();
-    file = task_lookup_next_fdget_rcu(task, fd);
-    rcu_read_unlock();
-    return file;
-#else
-    struct file *file;
-
-    rcu_read_lock();
-    for (;; (*fd)++) {
-        file = task_lookup_next_fd_rcu(task, fd);
-        if (!file || get_file_rcu(file))
-            break;
+    if (atomic) {
+        if (in_interrupt() || !spin_trylock(&task->alloc_lock))
+            return -EWOULDBLOCK;
+    } else {
+        task_lock(task);
     }
-    rcu_read_unlock();
-    return file;
-#endif
+    *files = task->files;
+    if (!*files) {
+        task_unlock(task);
+        return 0;
+    }
+    if (atomic) {
+        if (!spin_trylock(&(*files)->file_lock)) {
+            task_unlock(task);
+            return -EWOULDBLOCK;
+        }
+    } else {
+        spin_lock(&(*files)->file_lock);
+    }
+    return 0;
 }
-#endif
+
+static void portal_unlock_files(struct task_struct *task, struct files_struct *files)
+{
+    if (files) {
+        spin_unlock(&files->file_lock);
+        task_unlock(task);
+    }
+}
+
+/*
+ * The cwd, the same way: task_lock keeps task->fs alive (exit_fs() clears it
+ * under task_lock) and fs->lock keeps fs->pwd from changing (set_fs_pwd()
+ * holds it), so d_path() can run on pwd without path_get()/path_put();
+ * path_put() calls dput(), which may sleep.
+ */
+static void portal_read_cwd(portal_region *mem_region, struct task_struct *task)
+{
+    char *data_buf = PORTAL_DATA(mem_region);
+    struct osi_result_header *header = (struct osi_result_header *)data_buf;
+    struct osi_fd_entry *fd_entry = (struct osi_fd_entry *)(data_buf + sizeof(*header));
+    size_t string_offset = sizeof(*header) + sizeof(*fd_entry);
+    bool atomic = igloo_portal_context_atomic();
+    struct fs_struct *fs;
+    int len, err;
+
+    header->result_count = 0;
+    header->total_count = 0;
+    mem_region->header.size = sizeof(*header);
+
+    err = portal_d_path_ok();
+    if (err == -EWOULDBLOCK)
+        goto would_block;
+    if (err) {
+        mem_region->header.op = HYPER_RESP_READ_FAIL;
+        return;
+    }
+
+    if (atomic) {
+        if (in_interrupt() || !spin_trylock(&task->alloc_lock))
+            goto would_block;
+    } else {
+        task_lock(task);
+    }
+    fs = task->fs;
+    if (!fs) {
+        task_unlock(task);
+        mem_region->header.op = HYPER_RESP_READ_OK;
+        return;
+    }
+    if (atomic) {
+        if (!spin_trylock(&fs->lock)) {
+            task_unlock(task);
+            goto would_block;
+        }
+    } else {
+        spin_lock(&fs->lock);
+    }
+    len = portal_d_path_at(&fs->pwd, data_buf + string_offset, CHUNK_SIZE - string_offset);
+    spin_unlock(&fs->lock);
+    task_unlock(task);
+
+    if (len < 0) {
+        mem_region->header.op = HYPER_RESP_READ_FAIL;
+        return;
+    }
+    fd_entry->fd = AT_FDCWD;
+    fd_entry->name_offset = string_offset;
+    header->result_count = 1;
+    header->total_count = 1;
+    mem_region->header.addr = 0; // Signals we are done
+    mem_region->header.size = string_offset + len + 1;
+    mem_region->header.op = HYPER_RESP_READ_OK;
+    return;
+
+would_block:
+    portal_op_would_block(mem_region, HYPER_OP_READ_FDS);
+}
 
 void handle_op_read_fds(portal_region *mem_region)
 {
     struct task_struct *task;
-    struct file *file = NULL;
     struct files_struct *files;
     struct fdtable *fdt;
+    struct file *file;
     int count = 0;
     int total_count = 0;
-    int start_fd = 0;
-    int i;
+    int start_fd;
+    int i, len, err;
     size_t max_fds;
-    bool reached_end = false;
+    bool reached_end = true;
     char *data_buf = PORTAL_DATA(mem_region);
     struct osi_result_header *header = (struct osi_result_header *)data_buf;
     struct osi_fd_entry *fd_entry;
     char *string_buf;
     size_t string_offset;
-    char *path_buf = NULL;
-    struct path pwd;
 
     // Cast the start_fd to signed int to capture negative edgecases like AT_FDCWD
     start_fd = (int)(mem_region->header.addr);
@@ -1005,299 +1144,95 @@ void handle_op_read_fds(portal_region *mem_region)
     igloo_debug_osi("igloo: Handling HYPER_OP_READ_FDS starting at fd=%d for task %d\n",
                   start_fd, task ? task->pid : -1);
 
+    header->result_count = 0;
+    header->total_count = 0;
+    mem_region->header.size = sizeof(struct osi_result_header);
+
     if (!task) {
         igloo_debug_osi("igloo: No task found\n");
-        header->result_count = 0;
-        header->total_count = 0;
-        mem_region->header.size = (sizeof(struct osi_result_header));
-        mem_region->header.op = (HYPER_RESP_READ_FAIL);
-        goto cleanup;
+        mem_region->header.op = HYPER_RESP_READ_FAIL;
+        return;
     }
 
-    // -------------------------------------------------------------
-    // EDGECASE: Current Working Directory (AT_FDCWD)
-    // -------------------------------------------------------------
     if (start_fd == AT_FDCWD) {
-        igloo_debug_osi("igloo: Resolving AT_FDCWD for task\n");
-        
-        header->result_count = 0;
-        header->total_count = 0;
-
-        /*
-         * task->fs is cleared and freed by exit_fs() under task_lock(), so
-         * it must be read and its pwd pinned under task_lock() too (same as
-         * fs/proc's proc_cwd_link). Checking task->fs and then locking it
-         * unlocked races with the target exiting.
-         */
-        task_lock(task);
-        if (!task->fs) {
-            task_unlock(task);
-            mem_region->header.size = sizeof(struct osi_result_header);
-            mem_region->header.op = HYPER_RESP_READ_OK;
-            goto cleanup;
-        }
-        get_fs_pwd(task->fs, &pwd);
-        task_unlock(task);
-
-        path_buf = kmalloc(PATH_MAX, GFP_KERNEL);
-        if (path_buf) {
-            char *path = d_path(&pwd, path_buf, PATH_MAX);
-            if (!IS_ERR(path)) {
-                size_t name_len = strlen(path);
-                
-                // Ensure it fits
-                if (sizeof(struct osi_result_header) + sizeof(struct osi_fd_entry) + name_len + 1 <= CHUNK_SIZE) {
-                    fd_entry = (struct osi_fd_entry *)(data_buf + sizeof(struct osi_result_header));
-                    string_offset = sizeof(struct osi_result_header) + sizeof(struct osi_fd_entry);
-                    string_buf = data_buf + string_offset;
-                    
-                    fd_entry->fd = AT_FDCWD;
-                    fd_entry->name_offset = string_offset;
-                    
-                    strncpy(string_buf, path, name_len);
-                    string_buf[name_len] = '\0';
-                    
-                    header->result_count = 1;
-                    header->total_count = 1;
-                    
-                    mem_region->header.addr = 0; // Signals we are done
-                    mem_region->header.size = string_offset + name_len + 1;
-                    mem_region->header.op = HYPER_RESP_READ_OK;
-                } else {
-                    mem_region->header.op = HYPER_RESP_READ_FAIL;
-                }
-            } else {
-                mem_region->header.op = HYPER_RESP_READ_FAIL;
-            }
-            kfree(path_buf);
-        } else {
-            mem_region->header.op = HYPER_RESP_READ_FAIL;
-        }
-        
-        path_put(&pwd);
+        portal_read_cwd(mem_region, task);
         goto cleanup;
     }
 
-    // -------------------------------------------------------------
-    // EDGECASE: Reject Bad File Descriptors
-    // -------------------------------------------------------------
     if (start_fd < 0) {
         igloo_debug_osi("igloo: Invalid negative file descriptor: %d\n", start_fd);
-        header->result_count = 0;
-        header->total_count = 0;
-        mem_region->header.size = sizeof(struct osi_result_header);
         mem_region->header.op = HYPER_RESP_READ_FAIL;
         goto cleanup;
     }
 
-    // -------------------------------------------------------------
-    // STANDARD BEHAVIOR: File Descriptor Loop
-    // -------------------------------------------------------------
     max_fds = (CHUNK_SIZE / 2) / sizeof(struct osi_fd_entry);
-    header->result_count = 0;
-    header->total_count = 0;
-
     fd_entry = (struct osi_fd_entry *)(data_buf + sizeof(struct osi_result_header));
     string_offset = sizeof(struct osi_result_header) + (max_fds * sizeof(struct osi_fd_entry));
     string_buf = data_buf + string_offset;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-    /*
-     * Modern fd tables must be walked through the exported helper. Raw fdtable
-     * entries are RCU-managed and can be stale by the time d_path() consumes
-     * them.
-     */
-    {
-        unsigned int fd_cursor;
-
-        for (fd_cursor = 0; ; fd_cursor++) {
-            file = portal_fget_task_next(task, &fd_cursor);
-            if (!file) {
-                break;
-            }
-            total_count++;
-            fput(file);
-        }
-        header->total_count = total_count;
-
-        for (fd_cursor = (unsigned int)start_fd; ; fd_cursor++) {
-            file = portal_fget_task_next(task, &fd_cursor);
-            if (!file) {
-                reached_end = true;
-                break;
-            }
-            i = (int)fd_cursor;
-
-            if (count >= max_fds || string_offset >= CHUNK_SIZE - PATH_MAX) {
-                mem_region->header.addr = i;
-                fput(file);
-                break;
-            }
-
-            // Fill in fd entry
-            fd_entry->fd = (i);
-            fd_entry->name_offset = (string_offset);
-
-            // Move to temporary string buffer for path
-            path_buf = kmalloc(PATH_MAX, GFP_KERNEL);
-            if (path_buf) {
-                char *path = d_path(&file->f_path, path_buf, PATH_MAX);
-                if (!IS_ERR(path)) {
-                    size_t name_len = strlen(path);
-
-                    // Check if we have enough space for this name
-                    if (string_offset + name_len + 1 <= CHUNK_SIZE) {
-                        // Copy path to string buffer
-                        strncpy(string_buf, path, name_len);
-                        string_buf[name_len] = '\0';
-
-                        // Update string buffer position
-                        string_buf += name_len + 1;
-                        string_offset += name_len + 1;
-
-                        // Increment counts
-                        fd_entry++;
-                        count++;
-
-                        igloo_debug_osi("igloo: Processed fd %d: %s\n", i, path);
-                    } else {
-                        // Not enough space for this entry's name
-                        mem_region->header.addr = (i);
-                        igloo_debug_osi("igloo: Not enough space for fd %d path, will continue from here next time\n", i);
-                        kfree(path_buf);
-                        fput(file);
-                        break;
-                    }
-                }
-                kfree(path_buf);
-                path_buf = NULL;
-            }
-            fput(file);
-        }
+    err = portal_d_path_ok();
+    if (err && err != -EWOULDBLOCK) {
+        mem_region->header.op = HYPER_RESP_READ_FAIL;
+        goto cleanup;
     }
-#else
-    task_lock(task);
-    files = task->files;
+    if (err || portal_lock_files(task, &files)) {
+        portal_op_would_block(mem_region, HYPER_OP_READ_FDS);
+        goto cleanup;
+    }
     if (!files) {
-        task_unlock(task);
-        mem_region->header.size = (sizeof(struct osi_result_header));
-        mem_region->header.op = (HYPER_RESP_READ_OK);
+        mem_region->header.op = HYPER_RESP_READ_OK;
         goto cleanup;
     }
 
-    spin_lock(&files->file_lock);
     fdt = files_fdtable(files);
-
-    // Count total number of open files
     for (i = 0; i < fdt->max_fds; i++) {
         if (fdt->fd[i])
             total_count++;
     }
+    header->total_count = total_count;
 
-    // Store total count in header
-    header->total_count = (total_count);
-    spin_unlock(&files->file_lock);
-    task_unlock(task);
-
-    // Start filling fd entries from start_fd
-    for (i = start_fd; ; i++) {
-        task_lock(task);
-        files = task->files;
-        if (!files) {
-            reached_end = true;
-            task_unlock(task);
-            break;
-        }
-
-        spin_lock(&files->file_lock);
-        fdt = files_fdtable(files);
-        if (i >= fdt->max_fds) {
-            reached_end = true;
-            spin_unlock(&files->file_lock);
-            task_unlock(task);
-            break;
-        }
-
+    for (i = start_fd; i < fdt->max_fds; i++) {
         file = fdt->fd[i];
-
-        if (!file){
-            spin_unlock(&files->file_lock);
-            task_unlock(task);
-            igloo_debug_osi("igloo: No file for fd %d\n", i);
+        if (!file)
             continue;
-        }
-
-        if (count >= max_fds || string_offset >= CHUNK_SIZE - PATH_MAX) {
+        if (count >= max_fds) {
             // Store the next fd number to start from in the next call
             mem_region->header.addr = i;
-            spin_unlock(&files->file_lock);
-            task_unlock(task);
+            reached_end = false;
             break;
         }
-
-        // Get a reference to the file
-        get_file(file);
-        spin_unlock(&files->file_lock);
-        task_unlock(task);
-
-        // Fill in fd entry
-        fd_entry->fd = (i);
-        fd_entry->name_offset = (string_offset);
-
-        // Move to temporary string buffer for path
-        path_buf = kmalloc(PATH_MAX, GFP_KERNEL);
-        if (path_buf) {
-            char *path = d_path(&file->f_path, path_buf, PATH_MAX);
-            if (!IS_ERR(path)) {
-                size_t name_len = strlen(path);
-
-                // Check if we have enough space for this name
-                if (string_offset + name_len + 1 <= CHUNK_SIZE) {
-                    // Copy path to string buffer
-                    strncpy(string_buf, path, name_len);
-                    string_buf[name_len] = '\0';
-
-                    // Update string buffer position
-                    string_buf += name_len + 1;
-                    string_offset += name_len + 1;
-
-                    // Increment counts
-                    fd_entry++;
-                    count++;
-
-                    igloo_debug_osi("igloo: Processed fd %d: %s\n", i, path);
-                } else {
-                    // Not enough space for this entry's name
-                    mem_region->header.addr = (i);
-                    igloo_debug_osi("igloo: Not enough space for fd %d path, will continue from here next time\n", i);
-                    kfree(path_buf);
-                    path_buf = NULL;
-                    fput(file);
-                    break;
-                }
-            }
-            kfree(path_buf);
-            path_buf = NULL;
+        len = portal_d_path_at(&file->f_path, string_buf, CHUNK_SIZE - string_offset);
+        if (len == -ENAMETOOLONG && count) {
+            // Not enough space left for this path: continue from it next time
+            mem_region->header.addr = i;
+            reached_end = false;
+            break;
         }
-        // Release the file reference
-        fput(file);
+        if (len < 0) {
+            // No path for this fd (or too long for an empty page): skip it
+            igloo_debug_osi("igloo: no path for fd %d (%d)\n", i, len);
+            continue;
+        }
+        fd_entry->fd = i;
+        fd_entry->name_offset = string_offset;
+        string_buf += len + 1;
+        string_offset += len + 1;
+        fd_entry++;
+        count++;
     }
-#endif
+    portal_unlock_files(task, files);
 
     // If we processed all FDs, set next count to 0 to indicate completion
-    if (reached_end) {
+    if (reached_end)
         mem_region->header.addr = 0;
-    }
 
-    // Update count of FDs we're returning
-    header->result_count = (count);
-
-    mem_region->header.size = (string_offset);
-    mem_region->header.op = (HYPER_RESP_READ_OK);
+    header->result_count = count;
+    mem_region->header.size = string_offset;
+    mem_region->header.op = HYPER_RESP_READ_OK;
 
     igloo_debug_osi("igloo: Returned %d file descriptors (total: %d), buffer used: %zu bytes\n",
                   count, total_count, string_offset);
 
 cleanup:
-    if (task) put_task_struct(task);
+    put_task_struct(task);
 }

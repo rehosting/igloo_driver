@@ -216,8 +216,8 @@ to know about.
 | Runs | Ops |
 |---|---|
 | Always | `read`, `write`, `write_last`, `read_str`, `read_ptr_array`, `osi_proc_handles`, `osi_proc_all`, `kallsyms_lookup`, `ffi_exec` (the called function must not sleep), `lookup_netdev`, `get_netdev_state`, `set_scope_enabled`, `set_portalcall_fastpath`, `copy_buf_guest` (`GFP_ATOMIC`), `tramp_generate` (on the architectures with direct trampolines) |
-| Partly | `osi_proc`: another task's mm fields only if its `task_lock` is free and the call is not from interrupt context. `read_procargs`, `read_procargv`, `read_procenv`: the current task only. |
-| Never | Everything else: VFS and file ops, probe and hook (un)registration, pseudofile and netdev creation, MTD, `exec`, `dump`, `osi_mappings`, `osi_proc_exe`, `read_fds`, `register_portalcall_magic`. |
+| Partly | `osi_proc`: another task's mm fields only if its `task_lock` is free and the call is not from interrupt context. `read_procargs`, `read_procargv`, `read_procenv`: the current task only. `osi_proc_exe`, `read_fds`: only if the target's `task_lock` (and, for `read_fds`, its fd table's `file_lock` or, for the cwd, its `fs->lock`) is free, the call is not from interrupt context, and no rename, mount change or chdir of the current task is being written at that moment (`d_path()` would spin on it). |
+| Never | Everything else: VFS and file ops, probe and hook (un)registration, pseudofile and netdev creation, MTD, `exec`, `dump`, `osi_mappings`, `register_portalcall_magic`. |
 
 An op that is not run is counted in the `portal_atomic_refused` module
 parameter and named in a ratelimited kernel message. The host gets
