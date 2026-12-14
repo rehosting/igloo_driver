@@ -3,6 +3,7 @@
 #include "portal_internal.h"
 #include <linux/wait.h>
 #include <linux/sched.h>
+#include <linux/rcupdate.h>
 #include <linux/moduleparam.h>
 #include <linux/uaccess.h>
 #include "portal_op_list.h"
@@ -227,8 +228,9 @@ static const char *portal_op_name(int op)
  *
  * Some of these refuse part of their work themselves, with
  * portal_op_would_block(): OSI_PROC for another task whose task_lock is
- * held (portal_task_mm_peek()), and READ_PROCARGS/ARGV/ENV for any task but
- * current.
+ * held (portal_task_mm_peek()), READ_PROCARGS/ARGV/ENV for any task but
+ * current, OSI_PROC_EXE and READ_FDS when a lock they need is busy or a
+ * seqlock d_path() would spin on is being written (portal_d_path_ok()).
  */
 static bool portal_op_atomic_ok(int op)
 {
@@ -251,6 +253,13 @@ static bool portal_op_atomic_ok(int op)
     case HYPER_OP_SET_PORTALCALL_FASTPATH:
     /* GFP_ATOMIC inside an atomic call */
     case HYPER_OP_COPY_BUF_GUEST:
+    /*
+     * No mm or path references (mmput() and dput() may sleep), only tried
+     * locks, and d_path() only when the seqlocks it spins on aren't being
+     * written; the handlers refuse the rest themselves.
+     */
+    case HYPER_OP_OSI_PROC_EXE:
+    case HYPER_OP_READ_FDS:
     /* current only; the handler refuses other tasks */
     case HYPER_OP_READ_PROCARGS:
     case HYPER_OP_READ_PROCARGV:
@@ -585,9 +594,10 @@ out:
 /*
  * For callers that can run in either kind of context (direct trampolines run
  * in whatever context calls them): interrupts and softirqs, irqs off, a
- * preempt-disabled section where the kernel counts those, or the host's ops
- * inside an atomic portal call on this CPU (a kffi call that reaches a
- * trampoline from a kprobe handler's callback).
+ * preempt-disabled section where the kernel counts those, an RCU read section
+ * under preemptible RCU, or the host's ops inside an atomic portal call on
+ * this CPU (a kffi call that reaches a trampoline from a kprobe handler's
+ * callback).
  */
 bool igloo_portal_context_atomic(void)
 {
@@ -595,6 +605,15 @@ bool igloo_portal_context_atomic(void)
         return true;
 #ifdef CONFIG_PREEMPT_COUNT
     if (preempt_count())
+        return true;
+#endif
+#ifdef CONFIG_PREEMPT_RCU
+    /*
+     * Preemptible RCU doesn't count rcu_read_lock() in preempt_count, so
+     * without this a caller inside an RCU read section (where sleeping is
+     * illegal) looks sleepable.
+     */
+    if (rcu_preempt_depth())
         return true;
 #endif
     return atomic_read(&raw_cpu_ptr(&portal_slots)->depth) != 0;
@@ -631,6 +650,7 @@ int igloo_portal_fault(unsigned long num, unsigned long arg1, unsigned long arg2
 int igloo_portal_init(void)
 {
     portal_slots_init();
+    portal_osi_init();
     portal_bounce = (struct portal_bounce *)__get_free_pages(GFP_KERNEL,
                                                              get_order(PORTAL_BOUNCE_BYTES));
     if (portal_bounce) {
