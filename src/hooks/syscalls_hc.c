@@ -184,12 +184,14 @@ static inline void fill_handler(struct syscall_event *args, int argc, const unsi
     args->skip_syscall = false;
     args->argc = argc;
 
-    // Copy syscall name into the structure (with bounds checking)
+    // Copy the syscall name, zero-padded: the whole field goes to the host,
+    // and strncpy() is not guaranteed to pad (32-bit MIPS's doesn't), which
+    // would leave stack bytes after the NUL. strscpy_pad() is 5.2+.
+    memset(args->syscall_name, 0, sizeof(args->syscall_name));
     if (syscall_name) {
-        strncpy(args->syscall_name, syscall_name, SYSCALL_NAME_MAX_LEN - 1);
-        args->syscall_name[SYSCALL_NAME_MAX_LEN - 1] = '\0';
-    } else {
-        args->syscall_name[0] = '\0';
+        ssize_t _unused __attribute__((unused));
+
+        _unused = strscpy(args->syscall_name, syscall_name, sizeof(args->syscall_name));
     }
 
     // Copy arguments safely - add proper NULL checks before dereferencing
