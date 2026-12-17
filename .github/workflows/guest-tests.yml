@@ -9,13 +9,18 @@
 #
 # Per cell:
 #   1. build this tree's release tree for that one cell (`kernels-<cell>`);
-#   2. fill in every other cell from the igloo_driver release the penguin ref
-#      pins (.github/scripts/fill-kernels-tree.sh), since penguin requires a
-#      module for every kernel it stages. This tree must lock the same
-#      linux_builder as that release was built against, or the step fails;
-#   3. build penguin's image with the filled tree as the igloo-driver input
-#      (`--override-input igloo-driver path:<tree>`). Everything else in the
-#      image is whatever the chosen penguin ref locks;
+#   2. make a tree with a module for every kernel penguin stages, which
+#      penguin requires:
+#      - if this tree locks the same linux_builder as the penguin ref, fill
+#        in every other cell from the igloo_driver release that ref pins
+#        (.github/scripts/fill-kernels-tree.sh);
+#      - if not (a linux_builder bump), that release was built against the
+#        old kernels, so build every cell from this tree (`kernels`);
+#   3. build penguin's image with that tree as the igloo-driver input
+#      (`--override-input igloo-driver path:<tree>`) and, after a
+#      linux_builder bump, with this tree's linux_builder as its linux-builder
+#      input, so the kernels it stages are the ones the modules were built
+#      against. Everything else in the image is whatever the penguin ref locks;
 #   4. run test_target: the full suite, then, on the 6.13 cells, the 2-vCPU
 #      string-filter churn (syscall_strfilter_smp.yaml), which cannot be part
 #      of the full suite.
@@ -139,24 +144,51 @@ jobs:
           cat result-driver/BUILT_AGAINST.txt
 
       # penguin needs a module for every kernel it stages, each built against
-      # exactly that kernel (its nix/check-built-against.nix). The other cells
-      # come from the driver release the penguin ref pins, unchanged. This also
-      # fails, saying why, if this tree locks a different linux_builder from the
-      # one that release was built against: the module would not match the
-      # kernel the guest boots.
-      - name: Fill the other cells from penguin's pinned driver release
+      # exactly that kernel (its nix/check-built-against.nix).
+      #
+      # Same linux_builder in both locks: the other cells come from the driver
+      # release the penguin ref pins, unchanged, which was built against that
+      # linux_builder too.
+      #
+      # Different (this tree bumps linux_builder): the pinned release's modules
+      # were built against the old kernels, so every cell comes from this tree,
+      # and the next step builds penguin with this tree's linux_builder.
+      - name: Assemble the driver tree for penguin
         run: |
           set -euo pipefail
+          # The locked linux-builder input, as a flake reference.
+          lb_ref() {
+            python3 -c '
+          import json, sys
+          l = json.load(open(sys.argv[1]))
+          n = l["nodes"][l["nodes"][l["root"]]["inputs"]["linux-builder"]]["locked"]
+          assert n["type"] == "github", n
+          print("github:%s/%s/%s" % (n["owner"], n["repo"], n["rev"]))' "$1"
+          }
+          mine=$(lb_ref driver/flake.lock)
+          theirs=$(lb_ref penguin/flake.lock)
+          echo "linux-builder: this tree $mine, penguin $theirs"
           rm -rf driver-filled
-          driver/.github/scripts/fill-kernels-tree.sh \
-            penguin/flake.lock result-driver driver-filled
+          if [ "$mine" = "$theirs" ]; then
+            driver/.github/scripts/fill-kernels-tree.sh \
+              penguin/flake.lock result-driver driver-filled
+          else
+            echo "::notice::this tree moves linux-builder to $mine; building every cell and building penguin against it"
+            nix build --print-out-paths --out-link driver-filled \
+              ./driver#packages.x86_64-linux.kernels
+            cat driver-filled/BUILT_AGAINST.txt
+            echo "LB_OVERRIDE=$mine" >> "$GITHUB_ENV"
+          fi
 
       - name: Build penguin ${{ env.PENGUIN_REF }} with this driver
         run: |
           set -euo pipefail
+          args=(--override-input igloo-driver "path:$(readlink -f driver-filled)")
+          if [ -n "${LB_OVERRIDE:-}" ]; then
+            args+=(--override-input linux-builder "$LB_OVERRIDE")
+          fi
           nix build --print-out-paths --out-link result-image \
-            ./penguin#dockerImageStreamHashed \
-            --override-input igloo-driver "path:$PWD/driver-filled"
+            ./penguin#dockerImageStreamHashed "${args[@]}"
           loaded=$(./result-image | docker load | sed -n 's/^Loaded image: //p' | tail -n1)
           test -n "$loaded"
           # A tag of our own: the hash tag may be shared with other jobs on

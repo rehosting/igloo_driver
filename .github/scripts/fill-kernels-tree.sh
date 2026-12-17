@@ -97,9 +97,9 @@ if [ "$kernel" != "$theirs" ]; then
   every other cell from the release penguin pins. So this tree's flake.lock
   must resolve linux-builder to the same kernels as penguin's lock does.
 
-  If this change moves linux_builder, the guest tests can only run once a
-  penguin ref pins a driver release built against the new linux_builder: set
-  PENGUIN_TEST_REF (or workflow_dispatch's penguin_ref) to that ref.
+  If this change moves linux_builder, there is nothing to fill from: build
+  every cell from this tree (the kernels output) and build penguin with its
+  linux-builder input overridden to this tree's, as guest-tests.yml does.
 MSG
   exit 1
 fi
