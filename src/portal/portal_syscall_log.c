@@ -69,6 +69,8 @@ void handle_op_syscall_log_spec(portal_region *mem_region)
         ks->spec.suf[i][SYSCALL_LOG_SUF_MAX - 1] = '\0';
         if (ks->spec.kinds[i] > SYSCALL_LOG_UNSUPPORTED)
             ks->spec.kinds[i] = SYSCALL_LOG_UNSUPPORTED;
+        if (ks->spec.path_arg[i] < 0 || ks->spec.path_arg[i] >= (s32)ks->spec.nargs)
+            ks->spec.path_arg[i] = -1;
     }
     hash = syscall_normalized_name_hash(ks->spec.name);
     ks->hash = hash;
@@ -490,6 +492,29 @@ void syscall_log_row_build(struct syscall_log_row *row, const char *normsc,
             const char *path = fd_path((int)(u32)v, tmp);
 
             rw_hex(&w, v);
+            rw_putc(&w, '(');
+            if (path && *path)
+                put_esc(&w, path, strlen(path), 0);
+            else
+                rw_puts(&w, "[???]");
+            rw_putc(&w, ')');
+            break;
+        }
+        case SYSCALL_LOG_DFD: {
+            int fd = (int)(u32)v;
+            s32 pa = spec->path_arg[i];
+            const char *path;
+            char c = 0;
+
+            if (fd == AT_FDCWD)
+                rw_puts(&w, "AT_FDCWD");
+            else
+                rw_hex(&w, v);
+            /* an absolute path doesn't use the fd: no lookup */
+            if (pa >= 0 && ev->args[pa] &&
+                !get_user(c, (const char __user *)(unsigned long)ev->args[pa]) && c == '/')
+                break;
+            path = fd_path(fd, tmp);
             rw_putc(&w, '(');
             if (path && *path)
                 put_esc(&w, path, strlen(path), 0);

@@ -80,6 +80,11 @@ enum syscall_log_kind {
     SYSCALL_LOG_STR,            /* "<pre>[NULL]" or "<pre>0x<hex>(\"<escaped>\")" */
     SYSCALL_LOG_STRV,           /* "<pre>[NULL]" or "<pre>0x<hex>([<quoted>, ...])" */
     SYSCALL_LOG_PTR,            /* "<pre>[NULL]" or "<pre>0x<hex><suf>" */
+    /* A directory fd of an *at syscall: "<pre>AT_FDCWD" or "<pre>0x<hex>",
+     * then "(<path>|[???])" unless its path argument (path_arg) is absolute,
+     * i.e. starts with '/'; a NULL, empty or unreadable path (AT_EMPTY_PATH:
+     * the fd is the target) or no path_arg (-1) gets the path. */
+    SYSCALL_LOG_DFD,
     SYSCALL_LOG_UNSUPPORTED,    /* the host renders this syscall itself */
 };
 
@@ -171,6 +176,8 @@ struct syscall_log_spec {
     char name[SYSCALL_NAME_MAX_LEN];             /* syscall_event.syscall_name */
     u32 nargs;
     enum syscall_log_kind kinds[IGLOO_SYSCALL_MAXARGS];
+    s32 path_arg[IGLOO_SYSCALL_MAXARGS];         /* SYSCALL_LOG_DFD: the index of
+                                                  * its path argument, or -1 */
     char pre[IGLOO_SYSCALL_MAXARGS][SYSCALL_LOG_PRE_MAX];  /* e.g. "fd=" */
     char suf[IGLOO_SYSCALL_MAXARGS][SYSCALL_LOG_SUF_MAX];  /* e.g. "(stat)" */
 };
