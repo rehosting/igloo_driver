@@ -25,6 +25,7 @@
 #include <linux/fcntl.h>
 #include <linux/uaccess.h>
 #include <linux/rculist.h>
+#include <linux/compat.h>
 
 /*
  * Specs are immutable once published and never freed: a row being built may
@@ -247,6 +248,8 @@ static const char *fd_path(int fd, char *pathbuf)
     return p;
 }
 
+static void put_esc(struct row_writer *w, const char *s0, size_t n, char quote);
+
 /*
  * The host's procname: argv[0] from osi.get_args() (READ_PROCARGV), or
  * "[none]" when the argv area is missing or its first chunk cannot be read.
@@ -269,7 +272,7 @@ static bool put_procname(struct row_writer *w, char *tmp)
     nul = memchr(tmp, '\0', len);
     if (!nul && len < total)
         return false;
-    rw_put(w, tmp, nul ? nul - tmp : len);
+    put_esc(w, tmp, nul ? nul - tmp : len, 0);
     return true;
 none:
     if (mm)
@@ -279,22 +282,86 @@ none:
 }
 
 /*
- * Python's repr() of a latin-1 decoded str, as raw latin-1 bytes. Printable
- * per str.isprintable(): 0x20..0x7e, and 0xa1..0xff except 0xad.
+ * Length of the valid UTF-8 sequence at s[0..n), or 0 if there is none
+ * (Unicode's well-formed table, as Python's strict decoder: no overlong
+ * forms, no surrogates, nothing past U+10FFFF). *cp gets the code point.
  */
-static void put_pyrepr(struct row_writer *w, const unsigned char *s, size_t n)
+static size_t utf8_seq(const unsigned char *s, size_t n, u32 *cp)
 {
-    bool has_sq = memchr(s, '\'', n) != NULL;
-    bool has_dq = memchr(s, '"', n) != NULL;
-    char q = (has_sq && !has_dq) ? '"' : '\'';
-    size_t i;
+    unsigned char c = s[0], lo = 0x80, hi = 0xbf;
+    size_t len, i;
+    u32 v;
 
-    rw_putc(w, q);
-    for (i = 0; i < n; i++) {
+    if (c >= 0xc2 && c <= 0xdf) {
+        len = 2; v = c & 0x1f;
+    } else if (c >= 0xe0 && c <= 0xef) {
+        len = 3; v = c & 0x0f;
+        if (c == 0xe0) lo = 0xa0;
+        if (c == 0xed) hi = 0x9f;
+    } else if (c >= 0xf0 && c <= 0xf4) {
+        len = 4; v = c & 0x07;
+        if (c == 0xf0) lo = 0x90;
+        if (c == 0xf4) hi = 0x8f;
+    } else {
+        return 0;
+    }
+    if (n < len || s[1] < lo || s[1] > hi)
+        return 0;
+    for (i = 1; i < len; i++) {
+        if (i > 1 && (s[i] < 0x80 || s[i] > 0xbf))
+            return 0;
+        v = (v << 6) | (s[i] & 0x3f);
+    }
+    *cp = v;
+    return len;
+}
+
+static void rw_xesc(struct row_writer *w, unsigned int c)
+{
+    static const char hex[] = "0123456789abcdef";
+    char esc[4] = { '\\', 'x', hex[(c >> 4) & 0xf], hex[c & 0xf] };
+
+    rw_put(w, esc, 4);
+}
+
+/*
+ * The row's escape for a guest string (see syscalls_hc.h): valid UTF-8 kept,
+ * controls and backslash escaped, quote (if nonzero) escaped, other bytes
+ * \xNN. The host's escape_guest_str() is the same function.
+ */
+static void put_esc(struct row_writer *w, const char *s0, size_t n, char quote)
+{
+    const unsigned char *s = (const unsigned char *)s0;
+    size_t i = 0, run = 0;
+
+    while (i < n) {
         unsigned char c = s[i];
-        char esc[5];
+        size_t len;
+        u32 cp = 0;
 
-        if (c == q || c == '\\') {
+        if (c >= 0x20 && c < 0x7f && c != '\\' && c != (unsigned char)quote) {
+            i++;
+            run++;
+            continue;
+        }
+        if (c >= 0x80) {
+            len = utf8_seq(s + i, n - i, &cp);
+            if (len && cp >= 0xa0) {
+                i += len;
+                run += len;
+                continue;
+            }
+        } else {
+            len = 0;
+        }
+        rw_put(w, s0 + i - run, run);
+        run = 0;
+        if (len) {                  /* U+0080..U+009F */
+            rw_xesc(w, cp);
+            i += len;
+            continue;
+        }
+        if (c == '\\' || (quote && c == (unsigned char)quote)) {
             rw_putc(w, '\\');
             rw_putc(w, c);
         } else if (c == '\t') {
@@ -303,18 +370,43 @@ static void put_pyrepr(struct row_writer *w, const unsigned char *s, size_t n)
             rw_puts(w, "\\n");
         } else if (c == '\r') {
             rw_puts(w, "\\r");
-        } else if (c < 0x20 || (c >= 0x7f && c <= 0xa0) || c == 0xad) {
-            snprintf(esc, sizeof(esc), "\\x%02x", c);
-            rw_puts(w, esc);
         } else {
-            rw_putc(w, c);
+            rw_xesc(w, c);          /* C0, DEL, or not valid UTF-8 */
         }
+        i++;
     }
+    rw_put(w, s0 + i - run, run);
+}
+
+/* A string array element, quoted as Python's repr() picks its quote. */
+static void put_quoted(struct row_writer *w, const char *s, size_t n)
+{
+    char q = (memchr(s, '\'', n) && !memchr(s, '"', n)) ? '"' : '\'';
+
+    rw_putc(w, q);
+    put_esc(w, s, n, q);
     rw_putc(w, q);
 }
 
-/* The host's mem.read_char_ptrlist(addr, 20): pointers up to the first NULL
- * or unreadable slot, each read with read_str(). */
+/* Slot i of a user array of pointers: 32-bit for a compat task. */
+static int get_user_uptr(unsigned long uptr, int i, unsigned long *p)
+{
+#ifdef CONFIG_COMPAT
+    if (in_compat_syscall()) {
+        compat_uptr_t cp;
+
+        if (get_user(cp, (compat_uptr_t __user *)(uptr + i * sizeof(compat_uptr_t))))
+            return -EFAULT;
+        *p = (unsigned long)compat_ptr(cp);
+        return 0;
+    }
+#endif
+    return get_user(*p, (unsigned long __user *)(uptr + i * sizeof(unsigned long)));
+}
+
+/* Pointers up to the first NULL or unreadable slot, at most
+ * SYSCALL_LOG_STRV_MAX, each read with read_user_str(); ", ..." if the slot
+ * after the last one shown is readable and not NULL. */
 static void put_strv(struct row_writer *w, unsigned long uptr, char *tmp)
 {
     int i;
@@ -324,12 +416,18 @@ static void put_strv(struct row_writer *w, unsigned long uptr, char *tmp)
         unsigned long p = 0;
         size_t n;
 
-        if (get_user(p, (unsigned long __user *)(uptr + i * sizeof(unsigned long))) || !p)
+        if (get_user_uptr(uptr, i, &p) || !p)
             break;
         if (i)
             rw_puts(w, ", ");
         n = read_user_str(tmp, p);
-        put_pyrepr(w, tmp, n);
+        put_quoted(w, tmp, n);
+    }
+    if (i == SYSCALL_LOG_STRV_MAX) {
+        unsigned long p = 0;
+
+        if (!get_user_uptr(uptr, i, &p) && p)
+            rw_puts(w, ", ...");
     }
     rw_putc(w, ']');
 }
@@ -393,7 +491,10 @@ void syscall_log_row_build(struct syscall_log_row *row, const char *normsc,
 
             rw_hex(&w, v);
             rw_putc(&w, '(');
-            rw_puts(&w, path && *path ? path : "[???]");
+            if (path && *path)
+                put_esc(&w, path, strlen(path), 0);
+            else
+                rw_puts(&w, "[???]");
             rw_putc(&w, ')');
             break;
         }
@@ -404,7 +505,7 @@ void syscall_log_row_build(struct syscall_log_row *row, const char *normsc,
             }
             rw_hex(&w, v);
             rw_puts(&w, "(\"");
-            rw_put(&w, tmp, read_user_str(tmp, v));
+            put_esc(&w, tmp, read_user_str(tmp, v), '"');
             rw_puts(&w, "\")");
             break;
         case SYSCALL_LOG_STRV:
@@ -431,7 +532,12 @@ void syscall_log_row_build(struct syscall_log_row *row, const char *normsc,
         }
         rw_putc(&w, '\0');
     }
-    rw_shex(&w, ev->retval);
+    /* -4095..-1 is an error; anything below is a value (an address, on a
+     * 32-bit guest) and prints unsigned. The host names known errnos. */
+    if (ev->retval < -4095)
+        rw_hex(&w, (unsigned long)ev->retval);
+    else
+        rw_shex(&w, ev->retval);
     if (w.overflow)
         goto fail;
 

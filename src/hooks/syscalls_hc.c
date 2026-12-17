@@ -12,6 +12,11 @@
 #include <linux/binfmts.h>
 #include <linux/ptrace.h>
 #include <linux/syscalls.h>
+#include <linux/compat.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+#include <linux/sched/clock.h>
+#endif
 #include <trace/syscall.h>
 #include <asm/syscall.h>
 #include "syscalls_hc.h"
@@ -208,6 +213,18 @@ static inline void fill_handler(struct syscall_event *args, int argc, const unsi
     // can attribute the event without a separate OSI_PROC portal round-trip.
     args->pid = task_pid_nr(current);
     args->create_time = current->start_time;
+    args->tgid = task_tgid_nr(current);
+    args->time_ns = local_clock();
+    // current->comm can change under us (prctl/exec in another thread); a
+    // torn copy is harmless, and the field stays NUL-terminated and padded.
+    BUILD_BUG_ON(sizeof(args->comm) != TASK_COMM_LEN);
+    memset(args->comm, 0, sizeof(args->comm));
+    {
+        ssize_t _unused __attribute__((unused));
+
+        _unused = strscpy(args->comm, current->comm, sizeof(args->comm));
+    }
+    args->compat = in_compat_syscall();
     args->retval = 0; // Initialize to 0, will be set by hypercall
     args->log_row = NULL;
     args->log_row_len = 0;
