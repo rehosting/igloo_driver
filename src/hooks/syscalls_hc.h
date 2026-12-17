@@ -61,14 +61,24 @@ struct value_filter {
  * struct syscall_log_spec per syscall name (HYPER_OP_SYSCALL_LOG_SPEC), the
  * first time it sees an event for that name without one.
  *
- * Row layout: NUL-separated, latin-1 bytes as read from the guest:
+ * Row layout: NUL-separated UTF-8 (always valid: see put_esc()):
  *   procname \0 arg0 \0 ... arg(nargs-1) \0 retval
+ *
+ * Every guest string in a row (procname, fd paths, string arguments, string
+ * array elements) goes through the same escape: valid UTF-8 is kept; C0 and
+ * C1 controls and DEL become \t, \n, \r or \xNN; a backslash is doubled;
+ * the enclosing quote, if any, gets a backslash; and each byte that is not
+ * part of valid UTF-8 becomes \xNN. A string array is
+ * [<elem>, <elem>, ...] with each element quoted as Python's repr() would
+ * ('...' unless it contains ' and no "), and ", ..." before the ] when the
+ * array has more than SYSCALL_LOG_STRV_MAX entries. A compat task's array
+ * holds 32-bit pointers.
  */
 enum syscall_log_kind {
     SYSCALL_LOG_INT = 0,        /* "<pre>0x<hex>" */
     SYSCALL_LOG_FD,             /* "<pre>0x<hex>(<path>|[???])" */
-    SYSCALL_LOG_STR,            /* "<pre>[NULL]" or "<pre>0x<hex>(\"<string>\")" */
-    SYSCALL_LOG_STRV,           /* "<pre>[NULL]" or "<pre>0x<hex>([<repr>, ...])" */
+    SYSCALL_LOG_STR,            /* "<pre>[NULL]" or "<pre>0x<hex>(\"<escaped>\")" */
+    SYSCALL_LOG_STRV,           /* "<pre>[NULL]" or "<pre>0x<hex>([<quoted>, ...])" */
     SYSCALL_LOG_PTR,            /* "<pre>[NULL]" or "<pre>0x<hex><suf>" */
     SYSCALL_LOG_UNSUPPORTED,    /* the host renders this syscall itself */
 };
@@ -115,6 +125,8 @@ struct syscall_hook {
     bool log_row;
 };
 
+#define SYSCALL_COMM_LEN 16                /* TASK_COMM_LEN */
+
 struct syscall_event {
     uint64_t args[IGLOO_SYSCALL_MAXARGS]; /* Syscall arguments */
     uint64_t pc;                       /* Program counter */
@@ -127,9 +139,20 @@ struct syscall_event {
                                         * separate OSI_PROC round-trip */
     uint64_t create_time;              /* current->start_time (process identity,
                                         * stable across execve) */
+    uint64_t time_ns;                  /* local_clock() when the hook ran: the
+                                        * kernel log's clock. Not ktime_get_ns():
+                                        * with Penguin's clocksource=jiffies that
+                                        * only moves once a tick (4 ms at HZ=250) */
+    u32 tgid;                          /* current->tgid: the process id (pid
+                                        * above is the thread's) */
     u32 argc;                          /* Number of arguments */
     bool skip_syscall;                 /* Flag to skip syscall execution */
     char syscall_name[SYSCALL_NAME_MAX_LEN]; /* Name of syscall (embedded in structure) */
+    /* Placed here, in what was padding, to keep the event small: the hook
+     * path keeps IGLOO_STACK_BATCH_SIZE + 1 of them on the stack. */
+    char comm[SYSCALL_COMM_LEN];       /* current->comm, NUL-padded */
+    bool compat;                       /* a compat (32-bit pointer) task on a
+                                        * 64-bit kernel: in_compat_syscall() */
     /* Guest-built log row (hooks with log_row set; see portal_syscall_log.c).
      * log_row points at log_row_len bytes of kernel memory, valid only
      * during this event's hypercall. */
