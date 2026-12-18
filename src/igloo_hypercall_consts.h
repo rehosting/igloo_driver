@@ -32,6 +32,8 @@ enum igloo_hypercall_constants {
     IGLOO_HYP_SETUP_TASK_COMM = 0x133a,
     IGLOO_HYP_SIGNAL_DELIVER = 0x133b,
     IGLOO_HYP_PROC_EXIT = 0x133c,
+    IGLOO_HYP_LOG_RECORDS = 0x133d,     /* (va1, len1, va2, len2): log records */
+    IGLOO_HYP_RING_DOORBELL = 0x133e,   /* (cpu, reason): drain the log ring */
     
     /* Uprobe operations */
     IGLOO_HYP_UPROBE_ENTER  = 0x6901,

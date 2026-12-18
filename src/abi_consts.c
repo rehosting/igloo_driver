@@ -15,3 +15,4 @@
  */
 #include "hyperfs/hyperfs_consts.h"
 #include "portal/portal_abi.h"
+#include "portal/igloo_ring.h"
