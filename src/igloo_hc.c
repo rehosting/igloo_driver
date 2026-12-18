@@ -11,6 +11,7 @@
 #include <linux/unistd.h>
 #include "syscalls_hc.h"
 #include "portal/portal.h"
+#include "portal/igloo_ring.h"
 #include "igloo_hypercall.h"
 #include "igloo_hypercall_consts.h"
 #include "portal/scope.h"
@@ -94,10 +95,9 @@ int init_module(void) {
     return 0;
 }
 
-/* Unregister probes */
+/* Normally built in. General module unload remains unsupported: probes
+ * are still registered even after netdev and ring callbacks stop. */
 void cleanup_module(void) {
-    // Unreachable, module is built in
-    printk(KERN_ERR "TODO\n");
-    /* At least don't leave the netdev notifier pointing at freed text. */
     igloo_portal_netdev_exit();
+    igloo_ring_exit();
 }

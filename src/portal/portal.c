@@ -8,6 +8,7 @@
 #include <linux/uaccess.h>
 #include "portal_op_list.h"
 #include "portal_tramp.h"
+#include "igloo_ring.h"
 #include <linux/netdevice.h>
 #include <net/net_namespace.h>
 
@@ -488,6 +489,10 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
     if (num != IGLOO_HYPER_PORTAL_INTERRUPT && !atomic){
         check_portal_interrupt();
     }
+
+    /* The host must have every earlier log record before it handles this
+     * call (a no-op unless the guest drains the log ring itself). */
+    igloo_ring_flush();
 
     if (atomic) {
         unsigned int d, i;

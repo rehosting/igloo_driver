@@ -11,6 +11,7 @@
 #include <net/inet_sock.h>
 #include <net/tcp_states.h>
 #include "igloo.h"
+#include "portal/igloo_ring.h"
 #include <linux/kallsyms.h>
 #include <linux/version.h>
 #include "igloo_hypercall_consts.h"
@@ -48,6 +49,8 @@ void igloo_sock_bind(struct socket *sock, struct sockaddr_storage *address){
 		short port = addr_in->sin_port;
 		short is_stream = (sock->type == SOCK_STREAM);
 	
+		if (igloo_ring_socket(false, is_stream, ntohs(addr_in->sin_port), &addr_in->sin_addr, false))
+			goto out;
 		// report procname + address
 		while (hrv == 1) {
 			// Read current->comm to ensure it's paged in and try again
@@ -64,6 +67,9 @@ void igloo_sock_bind(struct socket *sock, struct sockaddr_storage *address){
 		struct sockaddr_in6 *addr_in6 = (struct sockaddr_in6 *)address;
 		short port = addr_in6->sin6_port;
 		short is_stream = (sock->type == SOCK_STREAM);
+
+		if (igloo_ring_socket(false, is_stream, ntohs(addr_in6->sin6_port), &addr_in6->sin6_addr, true))
+			goto out;
 	
 		while (hrv == 1) {
 			// Read current->comm and addr_in6->sin6_addr to ensure it's paged in and try again
@@ -78,6 +84,7 @@ void igloo_sock_bind(struct socket *sock, struct sockaddr_storage *address){
 		snprintf(buffer, sizeof(buffer), "%hu:%ld", port, (long)current->pid);
 		igloo_hypercall2(IGLOO_IPV6_BIND, (unsigned long)&buffer, (unsigned long)is_stream);
 	}
+out:
 	mutex_unlock(&bind_mutex);
 }
 
@@ -104,6 +111,8 @@ void igloo_sock_release(struct socket *sock){
 			// that is still listening.
 			if (port != 0 && (!is_stream || sk->sk_state == TCP_LISTEN)){
 				__be32 ip = inet->inet_saddr;
+				if (igloo_ring_socket(true, is_stream, port, &ip, false))
+					goto out;
 				snprintf(buffer, sizeof(buffer), "%pI4:%u", &ip, port);
 				e = igloo_hypercall2(IGLOO_IPV4_RELEASE, (unsigned long)&buffer, (unsigned long)is_stream);
 			}
@@ -119,6 +128,8 @@ void igloo_sock_release(struct socket *sock){
 			// sockets that share the listener's local port.
 			if (port != 0 && (!is_stream || sk->sk_state == TCP_LISTEN)){
 				struct in6_addr *ip6 = &ipv6_s->saddr;
+				if (igloo_ring_socket(true, is_stream, port, ip6, true))
+					goto out;
 
 				snprintf(buffer, sizeof(buffer), "[%pI6c]:%u", ip6, port);
 
@@ -126,6 +137,7 @@ void igloo_sock_release(struct socket *sock){
 			}
 		}
 	}
+out:
 	mutex_unlock(&release_mutex);
 }
 
