@@ -52,48 +52,89 @@ struct value_filter {
 };
 
 /*
- * Guest-built log rows.
+ * Syscall log records.
  *
- * A logging hook (syscall_hook.log_row) gets, with each event, the strings the
- * host's syscall logger would otherwise collect with several portal round
- * trips: the process name, one rendered string per argument, and the return
- * value. How to render each argument is the host's choice: it sends one
+ * A logging hook (syscall_hook.log_row) has the guest capture, for each
+ * matching syscall, what the host's syscall logger would otherwise collect
+ * with several portal round trips: the process name, the strings, fd paths
+ * and string arrays its arguments point at, and the task's identity. The
+ * capture is a binary record (below); the host renders it into a row. What
+ * to capture for each argument is the host's choice: it sends one
  * struct syscall_log_spec per syscall name (HYPER_OP_SYSCALL_LOG_SPEC), the
  * first time it sees an event for that name without one.
  *
- * Row layout: NUL-separated UTF-8 (always valid: see put_esc()):
- *   procname \0 arg0 \0 ... arg(nargs-1) \0 retval
+ * Record format (all fields little-endian, whatever the guest's byte order;
+ * records are padded to a multiple of 8 bytes):
  *
- * Every guest string in a row (procname, fd paths, string arguments, string
- * array elements) goes through the same escape: valid UTF-8 is kept; C0 and
- * C1 controls and DEL become \t, \n, \r or \xNN; a backslash is doubled;
- * the enclosing quote, if any, gets a backslash; and each byte that is not
- * part of valid UTF-8 becomes \xNN. A string array is
- * [<elem>, <elem>, ...] with each element quoted as Python's repr() would
- * ('...' unless it contains ' and no "), and ", ..." before the ] when the
- * array has more than SYSCALL_LOG_STRV_MAX entries. A compat task's array
- * holds 32-bit pointers.
+ *   header   u16 magic_ver (IGLOO_REC_MAGIC_VER), u16 type (igloo_rec_type),
+ *            u32 len (whole record, padded), u64 seq (global, from 1),
+ *            u64 time_ns (local_clock()), u32 tgid, u32 tid        -- 32 bytes
+ *   SYSCALL  u64 subscription_id (host generation), s64 ret,
+ *            u16 name_id (from the spec), u8 nargs, u8 flags (igloo_rec_flags),
+ *            u8 nblobs, u8 pad[3], u64 args[nargs],
+ *            then nblobs x { u8 arg, u8 kind (igloo_rec_blob), u16 len, bytes }
+ *
+ * Blobs hold raw guest bytes (no escaping: the host does it). arg is the
+ * argument index, or IGLOO_BLOB_ARG_TASK for the process name and comm. An
+ * argument with no blob is rendered from its value alone: an int, a pointer,
+ * or a NULL string or string array.
  */
+#define IGLOO_REC_MAGIC_VER 0xa501
+#define IGLOO_REC_HDR_LEN 32
+#define IGLOO_REC_SYSCALL_LEN 24        /* fixed part after the header */
+#define IGLOO_BLOB_ARG_TASK 0xff
+
+enum igloo_rec_type {
+    IGLOO_REC_SOCKET = 4,               /* bind/release, igloo_ring.c */
+    IGLOO_REC_SIGNAL = 5,               /* signal observation, igloo_ring.c */
+    IGLOO_REC_EXEC = 3,                 /* entry snapshot, portal_syscall_log.c */
+    IGLOO_REC_SYSCALL = 1,
+    IGLOO_REC_TEST = 2,                 /* ring tests: payload is a pattern */
+};
+
+enum igloo_rec_flags {
+    IGLOO_REC_F_ENTER = 1,              /* logged at syscall entry */
+    IGLOO_REC_F_COMPAT = 2,             /* compat (32-bit pointer) task */
+};
+
+enum igloo_rec_blob {
+    IGLOO_BLOB_PROCNAME = 1,            /* argv[0], up to its NUL */
+    IGLOO_BLOB_PROCNAME_NONE,           /* no argv area: "[none]" */
+    IGLOO_BLOB_COMM,                    /* current->comm, up to its NUL */
+    IGLOO_BLOB_STR,                     /* the string at a pointer argument */
+    IGLOO_BLOB_FD,                      /* the path of an fd (or dirfd) arg */
+    IGLOO_BLOB_FD_NONE,                 /* the fd has no path: "[???]" */
+    IGLOO_BLOB_DFD_SKIP,                /* dirfd unused: its path is absolute */
+    IGLOO_BLOB_STRV_ELEM,               /* one string of a string array, in order */
+    IGLOO_BLOB_STRV_MORE,               /* the array goes on past SYSCALL_LOG_STRV_MAX */
+};
+
 enum syscall_log_kind {
-    SYSCALL_LOG_INT = 0,        /* "<pre>0x<hex>" */
-    SYSCALL_LOG_FD,             /* "<pre>0x<hex>(<path>|[???])" */
-    SYSCALL_LOG_STR,            /* "<pre>[NULL]" or "<pre>0x<hex>(\"<escaped>\")" */
-    SYSCALL_LOG_STRV,           /* "<pre>[NULL]" or "<pre>0x<hex>([<quoted>, ...])" */
-    SYSCALL_LOG_PTR,            /* "<pre>[NULL]" or "<pre>0x<hex><suf>" */
-    /* A directory fd of an *at syscall: "<pre>AT_FDCWD" or "<pre>0x<hex>",
-     * then "(<path>|[???])" unless its path argument (path_arg) is absolute,
-     * i.e. starts with '/'; a NULL, empty or unreadable path (AT_EMPTY_PATH:
-     * the fd is the target) or no path_arg (-1) gets the path. */
+    SYSCALL_LOG_INT = 0,        /* value only */
+    SYSCALL_LOG_FD,             /* FD or FD_NONE blob */
+    SYSCALL_LOG_STR,            /* STR blob unless NULL */
+    SYSCALL_LOG_STRV,           /* STRV_ELEM blobs (+ STRV_MORE) unless NULL */
+    SYSCALL_LOG_PTR,            /* value only */
+    /* A directory fd of an *at syscall: DFD_SKIP if its path argument
+     * (path_arg) is absolute, i.e. starts with '/'; otherwise (a NULL, empty
+     * or unreadable path, or no path_arg) FD or FD_NONE. */
     SYSCALL_LOG_DFD,
     SYSCALL_LOG_UNSUPPORTED,    /* the host renders this syscall itself */
 };
 
 enum syscall_log_row_status {
     SYSCALL_LOG_ROW_NONE = 0,   /* not a logging hook (or old driver) */
-    SYSCALL_LOG_ROW_OK,         /* log_row holds the row */
+    SYSCALL_LOG_ROW_OK,         /* log_row holds the record */
     SYSCALL_LOG_ROW_NOSPEC,     /* no spec for this syscall name yet */
-    SYSCALL_LOG_ROW_FALLBACK,   /* could not render exactly; host does it */
+    SYSCALL_LOG_ROW_FALLBACK,   /* could not capture exactly; host does it */
     SYSCALL_LOG_ROW_PENDING,    /* internal: requested, not built yet */
+    /* Ordered like igloo_delivery; snapshot under RCU, never dereference
+     * a hook pointer after leaving the hook table. */
+    SYSCALL_LOG_ROW_PENDING_ASYNC,
+    SYSCALL_LOG_ROW_PENDING_FLUSH,
+    SYSCALL_LOG_ROW_PENDING_SYNC,
+    EXEC_PENDING_RING,
+    EXEC_PENDING_FLUSH,
 };
 
 /* Syscall hook structure */
@@ -125,9 +166,18 @@ struct syscall_hook {
     /* Return value filtering with complex comparisons */
     struct value_filter retval_filter;              /* Return value filter */
 
-    /* Build the syscall's log row in the guest and pass it with the event
-     * (syscall_event.log_row; see portal_syscall_log.c). */
+    /* Build the syscall's log record in the guest (see portal_syscall_log.c).
+     * With read_only too, the record is delivered without an exit (the log
+     * ring, igloo_ring.c, or one IGLOO_HYP_LOG_RECORDS hypercall); without,
+     * it rides along with the event (syscall_event.log_row). */
     bool log_row;
+    /* The host never modifies the syscall or replies for this hook. */
+    bool read_only;
+    /* enum igloo_delivery, only for read_only log_row. Fits the v1 tail
+     * padding; zero-initialized registrations retain ring delivery. */
+    u8 delivery;
+    bool exec_event; /* entry snapshot instead of syscall log row */
+    u64 subscription_id; /* nonzero host generation, never a guest address */
 };
 
 #define SYSCALL_COMM_LEN 16                /* TASK_COMM_LEN */
@@ -158,28 +208,26 @@ struct syscall_event {
     char comm[SYSCALL_COMM_LEN];       /* current->comm, NUL-padded */
     bool compat;                       /* a compat (32-bit pointer) task on a
                                         * 64-bit kernel: in_compat_syscall() */
-    /* Guest-built log row (hooks with log_row set; see portal_syscall_log.c).
-     * log_row points at log_row_len bytes of kernel memory, valid only
-     * during this event's hypercall. */
+    /* Guest-built log record (hooks with log_row set; see
+     * portal_syscall_log.c). log_row points at log_row_len bytes of kernel
+     * memory, valid only during this event's hypercall. */
     char *log_row;
     u32 log_row_len;
     enum syscall_log_row_status log_row_status;
+    u64 subscription_id; /* snapshot while the hook is RCU-protected */
 };
 
-#define SYSCALL_LOG_PRE_MAX 32
-#define SYSCALL_LOG_SUF_MAX 64
-#define SYSCALL_LOG_ROW_MAX 8192
+#define SYSCALL_LOG_ROW_MAX 8192    /* largest record */
 #define SYSCALL_LOG_STR_MAX 4072    /* the host's read_str cap */
 #define SYSCALL_LOG_STRV_MAX 20     /* the host logger's argv/envp cap */
 
 struct syscall_log_spec {
     char name[SYSCALL_NAME_MAX_LEN];             /* syscall_event.syscall_name */
     u32 nargs;
+    u32 name_id;                                 /* the record's name_id (16 bits) */
     enum syscall_log_kind kinds[IGLOO_SYSCALL_MAXARGS];
     s32 path_arg[IGLOO_SYSCALL_MAXARGS];         /* SYSCALL_LOG_DFD: the index of
                                                   * its path argument, or -1 */
-    char pre[IGLOO_SYSCALL_MAXARGS][SYSCALL_LOG_PRE_MAX];  /* e.g. "fd=" */
-    char suf[IGLOO_SYSCALL_MAXARGS][SYSCALL_LOG_SUF_MAX];  /* e.g. "(stat)" */
 };
 
 struct syscall_log_row {
@@ -192,6 +240,7 @@ struct syscall_log_row {
 
 void syscall_log_row_build(struct syscall_log_row *row, const char *normsc,
                            u32 name_hash, const struct syscall_event *ev);
+bool exec_record_emit(const struct syscall_event *ev, const char *name, bool flush);
 void syscall_log_row_free(struct syscall_log_row *row);
 
 /* Structure to track registered syscall hooks */

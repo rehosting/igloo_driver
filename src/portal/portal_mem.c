@@ -353,7 +353,7 @@ void handle_op_read_str(portal_region *mem_region)
 
 // Handler for reading an array of pointers to null-terminated strings, terminated by a NULL pointer
 // Returns: header.size = number of strings included, header.addr = 1 if more remain, 0 if all included
-void handle_op_read_ptr_array(portal_region *mem_region)
+void portal_read_ptr_array(portal_region *mem_region, bool user_only)
 {
     unsigned long ptr_array_addr = mem_region->header.addr;
     size_t max_buf = CHUNK_SIZE;
@@ -394,7 +394,7 @@ void handle_op_read_ptr_array(portal_region *mem_region)
 
     while (buf_offset < max_buf) {
         // Read pointer from user or kernel
-        if (igloo_is_kernel_addr((unsigned long)user_ptr_array)) {
+        if (!user_only && igloo_is_kernel_addr((unsigned long)user_ptr_array)) {
             user_ptr = *(unsigned long *)user_ptr_array;
         } else {
             // For user addresses, handle 32-bit vs 64-bit
@@ -416,7 +416,7 @@ void handle_op_read_ptr_array(portal_region *mem_region)
             break;
 
         // Read string from pointer
-        if (igloo_is_kernel_addr(user_ptr)) {
+        if (!user_only && igloo_is_kernel_addr(user_ptr)) {
             strncpy(tmp, (const char *)user_ptr, sizeof(tmp) - 1);
             tmp[sizeof(tmp) - 1] = '\0';
         } else {
@@ -435,6 +435,11 @@ void handle_op_read_ptr_array(portal_region *mem_region)
     }
     mem_region->header.size = buf_offset;
     mem_region->header.op = HYPER_RESP_READ_OK;
+}
+
+void handle_op_read_ptr_array(portal_region *mem_region)
+{
+    portal_read_ptr_array(mem_region, false);
 }
 
 void handle_op_copy_buf_guest(portal_region *mem_region)

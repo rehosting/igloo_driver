@@ -9,6 +9,7 @@
 #include "igloo.h"
 #include "signal_hc.h"
 #include "portal/portal.h"
+#include "portal/igloo_ring.h"
 #include "portal/portal_internal.h"
 #include "args.h"
 
@@ -107,7 +108,8 @@ static int handler_ret(struct kretprobe_instance *ri, struct pt_regs *regs) {
         strncpy(event.comm, t->comm, TASK_COMM_LEN);
         event.drop = false;
 
-        do_signal_hyp(&event);
+        if (!igloo_ring_signal(&event))
+            do_signal_hyp(&event);
 
         if (event.drop) {
             drop = true;

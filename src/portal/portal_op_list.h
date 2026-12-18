@@ -52,4 +52,6 @@
     X(vfs_close, VFS_CLOSE) \
     X(write_last, WRITE_LAST) \
     X(read_procargv, READ_PROCARGV) \
-    X(syscall_log_spec, SYSCALL_LOG_SPEC)
+    X(syscall_log_spec, SYSCALL_LOG_SPEC) \
+    X(log_ring_config, LOG_RING_CONFIG) \
+    X(log_ring_observe, LOG_RING_OBSERVE)

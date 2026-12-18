@@ -20,6 +20,7 @@
 #include <trace/syscall.h>
 #include <asm/syscall.h>
 #include "syscalls_hc.h"
+#include "portal/igloo_ring.h"
 #include "args.h"
 #include "portal/portal.h"
 #include "portal/scope.h"
@@ -480,9 +481,18 @@ static inline void capture_syscall_event(struct syscall_event *dest,
 {
     memcpy(dest, template, sizeof(struct syscall_event));
     dest->hook = &hook->hook;
+    dest->subscription_id = hook->hook.subscription_id;
     if (!is_entry) dest->retval = retval;
-    if (hook->hook.log_row)
+    if (is_entry && hook->hook.exec_event && hook->hook.delivery < IGLOO_DELIVERY_SYNC) {
+        dest->log_row_status = hook->hook.delivery == IGLOO_DELIVERY_FLUSH ?
+            EXEC_PENDING_FLUSH : EXEC_PENDING_RING;
+    } else if (hook->hook.log_row && dest->subscription_id) {
+        /* Without a generation only the live portal callback is safe. */
         dest->log_row_status = SYSCALL_LOG_ROW_PENDING;
+        if (hook->hook.read_only)
+            dest->log_row_status = SYSCALL_LOG_ROW_PENDING_ASYNC +
+                min_t(u8, hook->hook.delivery, IGLOO_DELIVERY_SYNC);
+    }
 }
 
 /* Raise the copy size of each string slot to what this hook's filters need. */
@@ -609,6 +619,7 @@ static long process_syscall_hooks(
     struct syscall_log_row log_row = { 0 };
 
     struct kernel_syscall_hook *hook;
+    enum igloo_delivery delivery = IGLOO_DELIVERY_RING;
     int match_count = 0;
     int capacity = IGLOO_STACK_BATCH_SIZE;
     bool template_initialized = false;
@@ -732,16 +743,45 @@ static long process_syscall_hooks(
 
     kfree(ustrs);
 
+    /* Resolve across actual matching record consumers (including all-name
+     * hooks). Verification rows travel with synchronous events. Independent
+     * intervention hooks keep their normal reply path. */
+    for (i = 0; i < match_count; i++) {
+        enum syscall_log_row_status status = batch[i].log_row_status;
+
+        if (status == SYSCALL_LOG_ROW_PENDING || status == SYSCALL_LOG_ROW_PENDING_SYNC) {
+            delivery = IGLOO_DELIVERY_SYNC;
+            break;
+        }
+        if (status == SYSCALL_LOG_ROW_PENDING_FLUSH)
+            delivery = IGLOO_DELIVERY_FLUSH;
+    }
+
     // 4. Process Events
     for (i = 0; i < match_count; i++) {
         if (!is_entry) {
             batch[i].retval = modified_ret;
         }
-        if (batch[i].log_row_status == SYSCALL_LOG_ROW_PENDING) {
-            /* one row per syscall, rebuilt only if an earlier hook changed
-             * the return value */
+        if (batch[i].log_row_status >= EXEC_PENDING_RING) {
+            bool flush = batch[i].log_row_status == EXEC_PENDING_FLUSH;
+
+            batch[i].log_row_status = SYSCALL_LOG_ROW_NONE;
+            if (exec_record_emit(&batch[i], normsc, flush))
+                continue;
+            /* Cannot capture exactly: ordinary live callback, no seq spent. */
+        } else if (batch[i].log_row_status >= SYSCALL_LOG_ROW_PENDING) {
+            bool standalone = batch[i].log_row_status != SYSCALL_LOG_ROW_PENDING;
+
+            /* one record per syscall, rebuilt only if an earlier hook
+             * changed the return value */
             if (!log_row.built || log_row.retval != batch[i].retval)
                 syscall_log_row_build(&log_row, normsc, name_hash, &batch[i]);
+            if (log_row.status == SYSCALL_LOG_ROW_OK)
+                syscall_log_rec_finish(&log_row, batch[i].subscription_id, is_entry);
+            if (standalone && log_row.status == SYSCALL_LOG_ROW_OK) {
+                igloo_rec_emit(log_row.buf, log_row.len, delivery);
+                continue;
+            }
             batch[i].log_row = log_row.buf;
             batch[i].log_row_len = log_row.len;
             batch[i].log_row_status = log_row.status;

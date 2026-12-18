@@ -34,6 +34,7 @@
 #include "portal_op_list.h"
 
 bool igloo_is_kernel_addr(unsigned long addr);
+void portal_read_ptr_array(portal_region *mem_region, bool user_only);
 
 // Always print debug messages with highest priority
 #define igloo_pr_debug(fmt, ...) igloo_debug_portal(fmt, ##__VA_ARGS__)
