@@ -72,11 +72,32 @@ struct igloo_ring_config {
     u32 flags;          /* out: IGLOO_RING_F_* */
 };
 
-/* struct igloo_ring_config.flags */
+/* struct igloo_ring_config.flags (out). A host that does not know a flag
+ * can ignore it, except IGLOO_RING_F_COMMIT: it changes the ring framing. */
 #define IGLOO_RING_F_SEQ_AT_RESERVE 1u  /* per CPU, in-ring order is seq order */
 #define IGLOO_RING_F_SIZE_REDUCED   2u  /* size_out < the size asked for */
 #define IGLOO_RING_F_ALLOC_FAILED   4u  /* no rings (mode OFF): records stay
                                          * direct; a later config may retry */
+#define IGLOO_RING_F_COMMIT         8u  /* each record in a ring is followed by
+                                         * a commit word (below) */
+
+/*
+ * The commit word: IGLOO_RING_COMMIT_LEN bytes that follow each record in a
+ * ring (not in the record's len, and never sent with a direct record), so a
+ * ring slot is len + IGLOO_RING_COMMIT_LEN bytes:
+ *
+ *   le32 crc   CRC-32 (IEEE 802.3, as zlib's crc32()) of le32(pos) followed
+ *              by the record's len bytes, where pos is the record's offset
+ *              in the ring's byte count (the counter head and tail use)
+ *   le32 nseq  ~(low 32 bits of the record's seq)
+ *
+ * The producer computes it from the record it copies in and stores it after
+ * the record bytes, behind a write barrier. The host accepts a record only if
+ * both match what it read: bytes from a previous lap (another pos, another
+ * seq) or a mix of a new header and old bytes fail, even where the guest's
+ * barriers do not order its stores for the host's reading thread.
+ */
+#define IGLOO_RING_COMMIT_LEN 8
 
 /* Optional streams enabled only after host consumers are installed. */
 struct signal_event;

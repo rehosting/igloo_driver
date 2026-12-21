@@ -76,6 +76,9 @@ struct value_filter {
  *   EXEC     u64 subscription_id, u16 len[5], then filename, argv, envp,
  *            proc and parent, len[i] bytes each (see exec_record_emit())
  *
+ * In a log ring each record is followed by a commit word (igloo_ring.h,
+ * IGLOO_RING_F_COMMIT) that is not part of the record or its len.
+ *
  * Blobs hold raw guest bytes (no escaping: the host does it). arg is the
  * argument index, or IGLOO_BLOB_ARG_TASK for the process name and comm. An
  * argument with no blob is rendered from its value alone: an int, a pointer,
