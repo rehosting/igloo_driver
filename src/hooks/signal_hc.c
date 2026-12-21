@@ -34,7 +34,8 @@ static bool hook_matches_signal(struct kernel_signal_hook *hook, int sig, struct
     if (hook->hook.sig != 0 && hook->hook.sig != sig)
         return false;
     
-    if (hook->hook.pid_filter_enabled && hook->hook.filter_pid != task_tgid_vnr(t))
+    /* The same (global) pid the event reports. */
+    if (hook->hook.pid_filter_enabled && hook->hook.filter_pid != t->tgid)
         return false;
     
     if (hook->hook.comm_filter_enabled && strcmp(hook->hook.comm_filter, t->comm) != 0)
@@ -104,7 +105,8 @@ static int handler_ret(struct kretprobe_instance *ri, struct pt_regs *regs) {
         if (event.regs) {
             event.pc = instruction_pointer(event.regs);
         }
-        event.pid = task_tgid_vnr(t);
+        /* Global tgid, as on the ring path (SIGNAL records). */
+        event.pid = t->tgid;
         strncpy(event.comm, t->comm, TASK_COMM_LEN);
         event.drop = false;
 
