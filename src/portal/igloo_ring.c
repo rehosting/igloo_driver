@@ -15,7 +15,8 @@
  * CPU publishes head, as the reserve offset at that moment, so head never
  * covers a record that is still being written. If the ring is full the record
  * is dropped and ctl->dropped counts it; its seq is gone too, so the host
- * sees the gap.
+ * sees the gap. Records that cannot be reconstructed later (socket and
+ * signal observations, exec snapshots) go directly to the host instead.
  *
  * The host always reads [tail, head) from guest-physical memory and
  * advances tail. In both modes it drains all CPUs by seq at shutdown, on
@@ -96,11 +97,6 @@ noinline void igloo_ring_mid_append(void)
     barrier();
 }
 
-bool igloo_ring_records_async(void)
-{
-    return smp_load_acquire(&ring_mode) != IGLOO_RING_OFF && !READ_ONCE(ring_stopping);
-}
-
 static void ring_copy_in(struct ring_cpu *rc, u32 at, const void *rec, u32 len)
 {
     u32 off = at & rc->mask, first = min_t(u32, len, rc->mask + 1 - off);
@@ -161,8 +157,11 @@ commit:
         rc->flush_pending = true;
     if (--rc->nest == 0) {
         h = READ_ONCE(rc->reserve);
-        smp_wmb();
-        WRITE_ONCE(ctl->head, h);
+        /* The host reads the ring from another thread, also when the guest
+         * is UP, where smp_*() barriers are only compiler barriers. Order
+         * the record bytes before head for it (paired with the host's
+         * acquire fence between reading head and reading the data). */
+        virt_store_release(&ctl->head, h);
         flush = rc->flush_pending;
         rc->flush_pending = false;
         used = h - READ_ONCE(ctl->tail);
@@ -181,9 +180,10 @@ commit:
     return ok;
 }
 
-void igloo_rec_emit(const void *rec, u32 len, enum igloo_delivery delivery)
+static void rec_emit(const void *rec, u32 len, enum igloo_delivery delivery, bool direct_on_full)
 {
     int mode;
+    bool queued;
 
     /* Exit waits for admitted producers before the final kick. Further
      * records take the direct path without touching the rings. */
@@ -199,8 +199,23 @@ void igloo_rec_emit(const void *rec, u32 len, enum igloo_delivery delivery)
         igloo_hypercall4(IGLOO_HYP_LOG_RECORDS, (unsigned long)rec, len, 0, 0);
         return;
     }
-    ring_append(rec, len, delivery == IGLOO_DELIVERY_FLUSH, false);
+    queued = ring_append(rec, len, delivery == IGLOO_DELIVERY_FLUSH, direct_on_full);
     rcu_read_unlock();
+    /* The very same record, seq included, as if it had been synchronous. */
+    if (!queued && direct_on_full)
+        igloo_hypercall4(IGLOO_HYP_LOG_RECORDS, (unsigned long)rec, len, 0, 0);
+}
+
+void igloo_rec_emit(const void *rec, u32 len, enum igloo_delivery delivery)
+{
+    rec_emit(rec, len, delivery, false);
+}
+
+/* A snapshot that cannot be reconstructed later (an exec entry): on a full
+ * ring deliver it directly instead of dropping it. */
+void igloo_rec_emit_snapshot(const void *rec, u32 len, enum igloo_delivery delivery)
+{
+    rec_emit(rec, len, delivery, true);
 }
 
 /* HYPER_OP_LOG_RING_OBSERVE: one activation, after the host has mapped
@@ -276,8 +291,10 @@ bool igloo_ring_signal(const struct signal_event *event)
     put_unaligned_le64(event->pc, body);
     put_unaligned_le32(event->sig, body + 8);
     memcpy(body + 16, event->comm, 16);
-    return emit_observation(buf, sizeof(buf), IGLOO_REC_SIGNAL, event->pid,
-                            task_pid_vnr(event->task));
+    /* Global IDs, like every other record type (the legacy hypercall's
+     * pid was namespace-relative). */
+    return emit_observation(buf, sizeof(buf), IGLOO_REC_SIGNAL, event->task->tgid,
+                            event->task->pid);
 }
 
 /* ---- consumers ---- */

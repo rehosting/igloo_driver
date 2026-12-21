@@ -469,8 +469,15 @@ static inline bool hook_matches_syscall_return(struct kernel_syscall_hook *hook,
 }
 
 // Unified syscall hook processing function
-// Stack buffer size for the common case (fast path)
+// Stack buffer size for the common case (fast path). An event is 192 bytes
+// on a 32-bit kernel, where four of them plus the template push this frame
+// past the 1 KiB warning limit (8 KiB stacks, under the portal's own frames).
+// More matching hooks take the heap path below.
+#if BITS_PER_LONG == 32
+#define IGLOO_STACK_BATCH_SIZE 3
+#else
 #define IGLOO_STACK_BATCH_SIZE 4
+#endif
 
 // Helper to fill event data
 static inline void capture_syscall_event(struct syscall_event *dest, 
@@ -483,7 +490,11 @@ static inline void capture_syscall_event(struct syscall_event *dest,
     dest->hook = &hook->hook;
     dest->subscription_id = hook->hook.subscription_id;
     if (!is_entry) dest->retval = retval;
-    if (is_entry && hook->hook.exec_event && hook->hook.delivery < IGLOO_DELIVERY_SYNC) {
+    /* Only an observe-only hook may give up its live callback: a hook that
+     * can affect execution keeps it, whatever its delivery. The record
+     * carries the subscription ID, so it needs one. */
+    if (is_entry && hook->hook.exec_event && hook->hook.read_only &&
+        dest->subscription_id && hook->hook.delivery < IGLOO_DELIVERY_SYNC) {
         dest->log_row_status = hook->hook.delivery == IGLOO_DELIVERY_FLUSH ?
             EXEC_PENDING_FLUSH : EXEC_PENDING_RING;
     } else if (hook->hook.log_row && dest->subscription_id) {

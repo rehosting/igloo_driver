@@ -200,9 +200,10 @@ static size_t read_user_str(char *dst, unsigned long uptr)
     return total;
 }
 
-/* Five little-endian u16 lengths followed by filename, argv, envp, proc
- * and parent. Reuse the portal encoders (including compat, per-string and
- * per-array limits, parent lookup by global tgid and native OSI layout).
+/* The subscription ID (u64), then five little-endian u16 lengths followed
+ * by filename, argv, envp, proc and parent. Reuse the portal encoders
+ * (including compat, per-string and per-array limits, parent lookup by
+ * global tgid and native OSI layout).
  * Never treat a syscall argument as a trusted kernel pointer. */
 static bool exec_field(struct rec_writer *w, u8 *length, const void *data, size_t len)
 {
@@ -239,8 +240,9 @@ bool exec_record_emit(const struct syscall_event *ev, const char *name, bool flu
     w.buf = kzalloc(4096, GFP_KERNEL);
     if (!w.buf)
         goto out;
-    w.len = IGLOO_REC_HDR_LEN + 10;
-    lengths = w.buf + IGLOO_REC_HDR_LEN;
+    w.len = IGLOO_REC_HDR_LEN + IGLOO_REC_EXEC_LEN;
+    put_unaligned_le64(ev->subscription_id, w.buf + IGLOO_REC_HDR_LEN);
+    lengths = w.buf + IGLOO_REC_HDR_LEN + 8;
     n = ev->args[at] ? read_user_str((char *)tmp, ev->args[at]) : 0;
     /* Leave AT_EMPTY_PATH to the original get_fd_name path. */
     if ((at && !n && (ev->args[4] & AT_EMPTY_PATH)) ||
@@ -267,7 +269,7 @@ bool exec_record_emit(const struct syscall_event *ev, const char *name, bool flu
     rec_header(w.buf, IGLOO_REC_EXEC, ev);
     put_unaligned_le32(w.len, w.buf + 4);
     put_unaligned_le64(igloo_rec_next_seq(), w.buf + 8);
-    igloo_rec_emit(w.buf, w.len, flush ? IGLOO_DELIVERY_FLUSH : IGLOO_DELIVERY_RING);
+    igloo_rec_emit_snapshot(w.buf, w.len, flush ? IGLOO_DELIVERY_FLUSH : IGLOO_DELIVERY_RING);
     sent = true;
 out:
     kfree(w.buf);
