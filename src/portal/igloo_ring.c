@@ -26,6 +26,16 @@
  * reconstructed later (socket and signal observations, exec snapshots) go
  * directly to the host instead, with a seq taken at that point.
  *
+ * Each record in a ring is followed by a commit word (igloo_ring.h), stored
+ * after the record bytes: a CRC over the record and its ring position, and
+ * its seq. Head is the host's hint of where committed records end; the
+ * commit word is the proof that the bytes before it are this lap's record.
+ * The host needs that proof on guests whose barriers emit no instruction
+ * (ARMv5, MIPS32 without weak ordering) or that TCG runs without host
+ * fences: its reading thread can then see head, or some of a record's bytes,
+ * before the rest. It retries a record that fails the check at the next
+ * drain.
+ *
  * The host always reads [tail, head) from guest-physical memory and
  * advances tail. In both modes it drains all CPUs by seq at shutdown, on
  * direct LOG_RECORDS and on synchronous IGLOO_HYP_RING_DOORBELL (watermark,
@@ -116,6 +126,41 @@ static void ring_copy_in(struct ring_cpu *rc, u32 at, const void *rec, u32 len)
         memcpy(rc->data, (const u8 *)rec + first, len - first);
 }
 
+/* CRC-32 (IEEE 802.3, reflected 0xedb88320), chained like zlib's
+ * crc32(data, crc): the host checks the commit word with zlib. The table is
+ * filled before the rings exist (ring_crc_init, under ring_config_lock). */
+static u32 ring_crc_table[256];
+
+static void ring_crc_init(void)
+{
+    u32 i, k, c;
+
+    for (i = 0; i < 256; i++) {
+        c = i;
+        for (k = 0; k < 8; k++)
+            c = (c & 1) ? 0xedb88320u ^ (c >> 1) : c >> 1;
+        ring_crc_table[i] = c;
+    }
+}
+
+static u32 ring_crc(u32 crc, const u8 *p, u32 len)
+{
+    crc = ~crc;
+    while (len--)
+        crc = ring_crc_table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
+    return ~crc;
+}
+
+/* The commit word of the record @rec (seq stamped) reserved at @pos. */
+static void ring_commit_word(u8 *out, u32 pos, const u8 *rec, u32 len)
+{
+    u8 p[4];
+
+    put_unaligned_le32(pos, p);
+    put_unaligned_le32(ring_crc(ring_crc(0, p, 4), rec, len), out);
+    put_unaligned_le32(~get_unaligned_le32(rec + 8), out + 4);
+}
+
 static void ring_doorbell(int cpu, int reason);
 static void ring_test_record(u32 nest);
 
@@ -140,7 +185,8 @@ static int ring_append(u8 *rec, u32 len, bool flush, bool direct_on_full, bool s
 {
     struct ring_cpu *rc;
     struct igloo_ring_ctl *ctl;
-    u32 res = 0, used, h;
+    u8 commit[IGLOO_RING_COMMIT_LEN];
+    u32 res = 0, used, h, slot = len + IGLOO_RING_COMMIT_LEN;
     unsigned long flags;
     bool notify = false, full = false;
     int cpu, ret = RING_FULL;
@@ -162,27 +208,33 @@ static int ring_append(u8 *rec, u32 len, bool flush, bool direct_on_full, bool s
     /* The reserve and the seq form one section: an interrupt cannot take a
      * later seq at an earlier ring position. */
     local_irq_save(flags);
-    if (len > ctl->size) {
+    if (slot > ctl->size) {
         full = true;
     } else {
         do {
             res = READ_ONCE(rc->reserve);
             used = res - READ_ONCE(ctl->tail);
-            if (used > ctl->size || len > ctl->size - used) {
+            if (used > ctl->size || slot > ctl->size - used) {
                 full = true;
                 break;
             }
-        } while (cmpxchg(&rc->reserve, res, res + len) != res);
+        } while (cmpxchg(&rc->reserve, res, res + slot) != res);
     }
     if (stamp && (!full || direct_on_full))
         igloo_rec_stamp_seq(rec);
     local_irq_restore(flags);
     if (full)
         goto drop;
+    /* From the caller's copy (the seq is in it now): the bytes the ring gets. */
+    ring_commit_word(commit, res, rec, len);
     ring_copy_in(rc, res, rec, len);
     igloo_ring_mid_append();
     if (unlikely(READ_ONCE(ring_test_flags) & IGLOO_RING_TEST_NEST) && rc->nest == 1)
         ring_test_record(rc->nest);
+    /* The commit word goes last: the record bytes before it, for the host
+     * (virt_wmb is a real barrier on UP kernels too). */
+    virt_wmb();
+    ring_copy_in(rc, res + len, commit, sizeof(commit));
     ret = RING_APPENDED;
     atomic_long_inc(&ring_records);
     goto commit;
@@ -235,7 +287,8 @@ static void rec_emit(void *rec, u32 len, enum igloo_delivery delivery, bool dire
 
     /* A valid record may exceed the entire ring (8 KiB row, 4 KiB
      * configuration). Only transient lack of space is a ring drop. */
-    if (delivery == IGLOO_DELIVERY_SYNC || mode == IGLOO_RING_OFF || len > ring_size) {
+    if (delivery == IGLOO_DELIVERY_SYNC || mode == IGLOO_RING_OFF ||
+        len + IGLOO_RING_COMMIT_LEN > ring_size) {
         /* In both ring modes the host drains committed predecessors under
          * its delivery lock before dispatching this synchronous record. */
         rcu_read_unlock();
@@ -655,7 +708,7 @@ void handle_op_log_ring_config(portal_region *mem_region)
 {
     struct igloo_ring_config *c = (void *)PORTAL_DATA(mem_region);
     struct igloo_ring_config in;
-    u32 flags = IGLOO_RING_F_SEQ_AT_RESERVE;
+    u32 flags = IGLOO_RING_F_SEQ_AT_RESERVE | IGLOO_RING_F_COMMIT;
     int err;
 
     mem_region->header.op = HYPER_RESP_WRITE_FAIL;
@@ -673,6 +726,7 @@ void handle_op_log_ring_config(portal_region *mem_region)
         goto out;
     }
     if (in.mode != IGLOO_RING_OFF) {
+        ring_crc_init();
         err = ring_alloc(in.size ? in.size : 65536, &flags);
         if (err == -EINVAL)
             goto out;
