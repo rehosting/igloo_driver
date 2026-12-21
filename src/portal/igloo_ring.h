@@ -79,10 +79,10 @@ enum igloo_delivery {
     IGLOO_DELIVERY_SYNC = 2,
 };
 void igloo_rec_emit(const void *rec, u32 len, enum igloo_delivery delivery);
+void igloo_rec_emit_snapshot(const void *rec, u32 len, enum igloo_delivery delivery);
 /* IGLOO_RING_GUEST: synchronously ring once for all committed records
  * before a portal exit. Never waits for uncommitted reservations. */
 void igloo_ring_flush(void);
-bool igloo_ring_records_async(void);
 void igloo_ring_exit(void);
 void igloo_ring_mid_append(void);
 

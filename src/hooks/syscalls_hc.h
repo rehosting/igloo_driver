@@ -73,6 +73,8 @@ struct value_filter {
  *            u16 name_id (from the spec), u8 nargs, u8 flags (igloo_rec_flags),
  *            u8 nblobs, u8 pad[3], u64 args[nargs],
  *            then nblobs x { u8 arg, u8 kind (igloo_rec_blob), u16 len, bytes }
+ *   EXEC     u64 subscription_id, u16 len[5], then filename, argv, envp,
+ *            proc and parent, len[i] bytes each (see exec_record_emit())
  *
  * Blobs hold raw guest bytes (no escaping: the host does it). arg is the
  * argument index, or IGLOO_BLOB_ARG_TASK for the process name and comm. An
@@ -82,6 +84,7 @@ struct value_filter {
 #define IGLOO_REC_MAGIC_VER 0xa501
 #define IGLOO_REC_HDR_LEN 32
 #define IGLOO_REC_SYSCALL_LEN 24        /* fixed part after the header */
+#define IGLOO_REC_EXEC_LEN 18           /* fixed part after the header */
 #define IGLOO_BLOB_ARG_TASK 0xff
 
 enum igloo_rec_type {
@@ -176,7 +179,8 @@ struct syscall_hook {
     /* enum igloo_delivery, only for read_only log_row. Fits the v1 tail
      * padding; zero-initialized registrations retain ring delivery. */
     u8 delivery;
-    bool exec_event; /* entry snapshot instead of syscall log row */
+    bool exec_event; /* with read_only: entry snapshot instead of the live
+                      * callback (a hook that may intervene stays live) */
     u64 subscription_id; /* nonzero host generation, never a guest address */
 };
 
