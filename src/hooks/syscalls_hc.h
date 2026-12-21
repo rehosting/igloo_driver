@@ -63,6 +63,26 @@ struct value_filter {
  * struct syscall_log_spec per syscall name (HYPER_OP_SYSCALL_LOG_SPEC), the
  * first time it sees an event for that name without one.
  *
+ * The spec's name_id picks the format for that name. A host that sets it
+ * (nonzero) gets binary records. A host that leaves it 0, as one written for
+ * the text-row ABI does (it does not know the field and zero-fills the
+ * spec), gets that ABI's text rows, built from the spec's pre and suf,
+ * unchanged. A text row always rides on the hook's own event: it never goes
+ * to the log ring, so the host sees no records it cannot parse.
+ *
+ * Text row layout: NUL-separated UTF-8 (always valid: see put_esc()):
+ *   procname \0 arg0 \0 ... arg(nargs-1) \0 retval
+ *
+ * Every guest string in a row (procname, fd paths, string arguments, string
+ * array elements) goes through the same escape: valid UTF-8 is kept; C0 and
+ * C1 controls and DEL become \t, \n, \r or \xNN; a backslash is doubled;
+ * the enclosing quote, if any, gets a backslash; and each byte that is not
+ * part of valid UTF-8 becomes \xNN. A string array is
+ * [<elem>, <elem>, ...] with each element quoted as Python's repr() would
+ * ('...' unless it contains ' and no "), and ", ..." before the ] when the
+ * array has more than SYSCALL_LOG_STRV_MAX entries. A compat task's array
+ * holds 32-bit pointers.
+ *
  * Record format (all fields little-endian, whatever the guest's byte order;
  * records are padded to a multiple of 8 bytes):
  *
@@ -115,22 +135,27 @@ enum igloo_rec_blob {
     IGLOO_BLOB_STRV_MORE,               /* the array goes on past SYSCALL_LOG_STRV_MAX */
 };
 
+/* Each kind: the record's capture, then the text row's rendering. */
 enum syscall_log_kind {
-    SYSCALL_LOG_INT = 0,        /* value only */
-    SYSCALL_LOG_FD,             /* FD or FD_NONE blob */
-    SYSCALL_LOG_STR,            /* STR blob unless NULL */
-    SYSCALL_LOG_STRV,           /* STRV_ELEM blobs (+ STRV_MORE) unless NULL */
-    SYSCALL_LOG_PTR,            /* value only */
+    SYSCALL_LOG_INT = 0,        /* value only; "<pre>0x<hex>" */
+    SYSCALL_LOG_FD,             /* FD or FD_NONE blob; "<pre>0x<hex>(<path>|[???])" */
+    SYSCALL_LOG_STR,            /* STR blob unless NULL;
+                                 * "<pre>[NULL]" or "<pre>0x<hex>(\"<escaped>\")" */
+    SYSCALL_LOG_STRV,           /* STRV_ELEM blobs (+ STRV_MORE) unless NULL;
+                                 * "<pre>[NULL]" or "<pre>0x<hex>([<quoted>, ...])" */
+    SYSCALL_LOG_PTR,            /* value only; "<pre>[NULL]" or "<pre>0x<hex><suf>" */
     /* A directory fd of an *at syscall: DFD_SKIP if its path argument
      * (path_arg) is absolute, i.e. starts with '/'; otherwise (a NULL, empty
-     * or unreadable path, or no path_arg) FD or FD_NONE. */
+     * or unreadable path, or no path_arg) FD or FD_NONE. As text:
+     * "<pre>AT_FDCWD" or "<pre>0x<hex>", then "(<path>|[???])" unless the
+     * path is absolute. */
     SYSCALL_LOG_DFD,
     SYSCALL_LOG_UNSUPPORTED,    /* the host renders this syscall itself */
 };
 
 enum syscall_log_row_status {
     SYSCALL_LOG_ROW_NONE = 0,   /* not a logging hook (or old driver) */
-    SYSCALL_LOG_ROW_OK,         /* log_row holds the record */
+    SYSCALL_LOG_ROW_OK,         /* log_row holds the record (or text row) */
     SYSCALL_LOG_ROW_NOSPEC,     /* no spec for this syscall name yet */
     SYSCALL_LOG_ROW_FALLBACK,   /* could not capture exactly; host does it */
     SYSCALL_LOG_ROW_PENDING,    /* internal: requested, not built yet */
@@ -224,17 +249,24 @@ struct syscall_event {
     u64 subscription_id; /* snapshot while the hook is RCU-protected */
 };
 
-#define SYSCALL_LOG_ROW_MAX 8192    /* largest record */
+#define SYSCALL_LOG_PRE_MAX 32
+#define SYSCALL_LOG_SUF_MAX 64
+#define SYSCALL_LOG_ROW_MAX 8192    /* largest record or text row */
 #define SYSCALL_LOG_STR_MAX 4072    /* the host's read_str cap */
 #define SYSCALL_LOG_STRV_MAX 20     /* the host logger's argv/envp cap */
 
 struct syscall_log_spec {
     char name[SYSCALL_NAME_MAX_LEN];             /* syscall_event.syscall_name */
     u32 nargs;
-    u32 name_id;                                 /* the record's name_id (16 bits) */
+    u32 name_id;                                 /* the record's name_id (16 bits);
+                                                  * 0: text rows (see above) */
     enum syscall_log_kind kinds[IGLOO_SYSCALL_MAXARGS];
     s32 path_arg[IGLOO_SYSCALL_MAXARGS];         /* SYSCALL_LOG_DFD: the index of
                                                   * its path argument, or -1 */
+    /* Text rows only. suf stays the last member: a text-row host sizes
+     * both from the offsets (pre's size is suf - pre, suf's is the end). */
+    char pre[IGLOO_SYSCALL_MAXARGS][SYSCALL_LOG_PRE_MAX];  /* e.g. "fd=" */
+    char suf[IGLOO_SYSCALL_MAXARGS][SYSCALL_LOG_SUF_MAX];  /* e.g. "(stat)" */
 };
 
 struct syscall_log_row {
@@ -243,6 +275,7 @@ struct syscall_log_row {
     u32 status;
     long retval;
     bool built;
+    bool text;          /* a text row (spec name_id 0), not a record */
 };
 
 void syscall_log_row_build(struct syscall_log_row *row, const char *normsc,

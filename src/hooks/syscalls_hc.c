@@ -497,10 +497,11 @@ static inline void capture_syscall_event(struct syscall_event *dest,
         dest->subscription_id && hook->hook.delivery < IGLOO_DELIVERY_SYNC) {
         dest->log_row_status = hook->hook.delivery == IGLOO_DELIVERY_FLUSH ?
             EXEC_PENDING_FLUSH : EXEC_PENDING_RING;
-    } else if (hook->hook.log_row && dest->subscription_id) {
-        /* Without a generation only the live portal callback is safe. */
+    } else if (hook->hook.log_row) {
+        /* Without a generation a record cannot be delivered (only a text
+         * row, on the live callback: see the process loop). */
         dest->log_row_status = SYSCALL_LOG_ROW_PENDING;
-        if (hook->hook.read_only)
+        if (hook->hook.read_only && dest->subscription_id)
             dest->log_row_status = SYSCALL_LOG_ROW_PENDING_ASYNC +
                 min_t(u8, hook->hook.delivery, IGLOO_DELIVERY_SYNC);
     }
@@ -760,7 +761,8 @@ static long process_syscall_hooks(
     for (i = 0; i < match_count; i++) {
         enum syscall_log_row_status status = batch[i].log_row_status;
 
-        if (status == SYSCALL_LOG_ROW_PENDING || status == SYSCALL_LOG_ROW_PENDING_SYNC) {
+        if ((status == SYSCALL_LOG_ROW_PENDING && batch[i].subscription_id) ||
+            status == SYSCALL_LOG_ROW_PENDING_SYNC) {
             delivery = IGLOO_DELIVERY_SYNC;
             break;
         }
@@ -787,18 +789,29 @@ static long process_syscall_hooks(
              * changed the return value */
             if (!log_row.built || log_row.retval != batch[i].retval)
                 syscall_log_row_build(&log_row, normsc, name_hash, &batch[i]);
-            if (log_row.status == SYSCALL_LOG_ROW_OK)
-                syscall_log_rec_finish(&log_row, batch[i].subscription_id, is_entry);
-            if (standalone && log_row.status == SYSCALL_LOG_ROW_OK) {
-                igloo_rec_emit(log_row.buf, log_row.len, delivery);
-                continue;
+            if (log_row.status == SYSCALL_LOG_ROW_OK && log_row.text) {
+                /* A text-row host (spec name_id 0): the row rides on the
+                 * event, as before records, whatever the hook's delivery. */
+                batch[i].log_row = log_row.buf;
+                batch[i].log_row_len = log_row.len;
+                batch[i].log_row_status = log_row.status;
+            } else if (log_row.status == SYSCALL_LOG_ROW_OK && !batch[i].subscription_id) {
+                /* A record needs the hook's subscription ID. */
+                batch[i].log_row_status = SYSCALL_LOG_ROW_NONE;
+            } else {
+                if (log_row.status == SYSCALL_LOG_ROW_OK)
+                    syscall_log_rec_finish(&log_row, batch[i].subscription_id, is_entry);
+                if (standalone && log_row.status == SYSCALL_LOG_ROW_OK) {
+                    igloo_rec_emit(log_row.buf, log_row.len, delivery);
+                    continue;
+                }
+                /* Rides on this hook's own exit: a seq of its own now. */
+                if (log_row.status == SYSCALL_LOG_ROW_OK)
+                    igloo_rec_stamp_seq(log_row.buf);
+                batch[i].log_row = log_row.buf;
+                batch[i].log_row_len = log_row.len;
+                batch[i].log_row_status = log_row.status;
             }
-            /* Rides on this hook's own exit: a seq of its own now. */
-            if (log_row.status == SYSCALL_LOG_ROW_OK)
-                igloo_rec_stamp_seq(log_row.buf);
-            batch[i].log_row = log_row.buf;
-            batch[i].log_row_len = log_row.len;
-            batch[i].log_row_status = log_row.status;
         }
         do_hyp(is_entry, &batch[i]);
         if (is_entry) {
