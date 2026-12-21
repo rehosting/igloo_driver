@@ -793,6 +793,9 @@ static long process_syscall_hooks(
                 igloo_rec_emit(log_row.buf, log_row.len, delivery);
                 continue;
             }
+            /* Rides on this hook's own exit: a seq of its own now. */
+            if (log_row.status == SYSCALL_LOG_ROW_OK)
+                igloo_rec_stamp_seq(log_row.buf);
             batch[i].log_row = log_row.buf;
             batch[i].log_row_len = log_row.len;
             batch[i].log_row_status = log_row.status;

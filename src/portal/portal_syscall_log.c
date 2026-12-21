@@ -268,7 +268,7 @@ bool exec_record_emit(const struct syscall_event *ev, const char *name, bool flu
     w.len = ALIGN(w.len, 8);
     rec_header(w.buf, IGLOO_REC_EXEC, ev);
     put_unaligned_le32(w.len, w.buf + 4);
-    put_unaligned_le64(igloo_rec_next_seq(), w.buf + 8);
+    /* igloo_rec_emit_snapshot stamps the seq. */
     igloo_rec_emit_snapshot(w.buf, w.len, flush ? IGLOO_DELIVERY_FLUSH : IGLOO_DELIVERY_RING);
     sent = true;
 out:
@@ -536,13 +536,13 @@ out:
     free_page((unsigned long)tmp);
 }
 
-/* Stamp a built record for one delivery: its ID, its entry flag and a
- * fresh global sequence number. */
+/* Stamp a built record for one delivery: its ID and its entry flag. The
+ * seq is stamped where it is delivered (igloo_rec_emit, or the caller for a
+ * record that rides on the hook's own exit). */
 void syscall_log_rec_finish(struct syscall_log_row *row, u64 subscription_id, bool is_entry)
 {
     u8 *body = (u8 *)row->buf + IGLOO_REC_HDR_LEN;
 
-    put_unaligned_le64(igloo_rec_next_seq(), row->buf + 8);
     put_unaligned_le64(subscription_id, body);
     body[19] = (body[19] & ~IGLOO_REC_F_ENTER) | (is_entry ? IGLOO_REC_F_ENTER : 0);
 }
