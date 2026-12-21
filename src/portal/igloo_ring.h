@@ -8,9 +8,12 @@
 #include <linux/atomic.h>
 
 /*
- * One per possible CPU, in one physically contiguous array that the host
- * reads (and writes tail in) in both ring modes. Native byte order;
- * each field has one writer. Counters are byte offsets mod 2^32.
+ * One per CPU id below the config reply's ncpus (the highest CPU present at
+ * activation + 1), in one physically contiguous array that the host reads
+ * (and writes tail in) in both ring modes. An id without a ring (not present)
+ * stays all zero. Native byte order; each field has one writer. Counters are
+ * byte offsets mod 2^32. On each CPU, records are in seq order (the seq is
+ * taken when the space is reserved).
  */
 struct igloo_ring_ctl {
     u32 head;           /* bytes committed (guest) */
@@ -59,27 +62,39 @@ struct igloo_ring_config {
     u32 timer_ms;       /* in: IGLOO_RING_GUEST drain period (0: none) */
     u32 test_flags;     /* in: enum igloo_ring_test */
     u32 tick_us;        /* in: IGLOO_RING_TEST_TICK period */
-    u32 ncpus;          /* out: entries in the ctl array */
+    u32 ncpus;          /* out: entries in the ctl array (highest present
+                         * CPU + 1) */
     u32 ctl_stride;     /* out: sizeof(struct igloo_ring_ctl) */
     u64 ctl_pa;         /* out */
     u64 ctl_va;         /* out */
-    u32 size_out;       /* out: bytes per CPU */
-    u32 pad;
+    u32 size_out;       /* out: bytes per CPU (may be below size: total ring
+                         * memory is capped) */
+    u32 flags;          /* out: IGLOO_RING_F_* */
 };
+
+/* struct igloo_ring_config.flags */
+#define IGLOO_RING_F_SEQ_AT_RESERVE 1u  /* per CPU, in-ring order is seq order */
+#define IGLOO_RING_F_SIZE_REDUCED   2u  /* size_out < the size asked for */
+#define IGLOO_RING_F_ALLOC_FAILED   4u  /* no rings (mode OFF): records stay
+                                         * direct; a later config may retry */
 
 /* Optional streams enabled only after host consumers are installed. */
 struct signal_event;
 bool igloo_ring_signal(const struct signal_event *event);
 bool igloo_ring_socket(bool release, bool stream, u16 port, const void *ip, bool ipv6);
 u64 igloo_rec_next_seq(void);
+/* Write a fresh seq into a record's header (bytes 8..15). */
+void igloo_rec_stamp_seq(void *rec);
 /* Wire values for syscall_hook.delivery, strongest last. */
 enum igloo_delivery {
     IGLOO_DELIVERY_RING = 0,
     IGLOO_DELIVERY_FLUSH = 1,
     IGLOO_DELIVERY_SYNC = 2,
 };
-void igloo_rec_emit(const void *rec, u32 len, enum igloo_delivery delivery);
-void igloo_rec_emit_snapshot(const void *rec, u32 len, enum igloo_delivery delivery);
+/* Both stamp the record's seq (header bytes 8..15) themselves, when it is
+ * reserved in the ring or sent directly. */
+void igloo_rec_emit(void *rec, u32 len, enum igloo_delivery delivery);
+void igloo_rec_emit_snapshot(void *rec, u32 len, enum igloo_delivery delivery);
 /* IGLOO_RING_GUEST: synchronously ring once for all committed records
  * before a portal exit. Never waits for uncommitted reservations. */
 void igloo_ring_flush(void);

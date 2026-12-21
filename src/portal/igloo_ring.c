@@ -2,21 +2,29 @@
  * The log ring: per-CPU buffers of log records, so a logging hook (a
  * read_only syscall hook with log_row) costs no exit.
  *
- * Each possible CPU has a ring of ring_size bytes (a power of two) and an
- * entry in one control array (struct igloo_ring_ctl), both linear-map memory
- * with a fixed guest-physical address, allocated once when the host first
- * enables the ring (HYPER_OP_LOG_RING_CONFIG), which also tells it where they
- * are. Records (format: syscalls_hc.h) are appended whole and may wrap.
+ * Each CPU present when the host first enables the ring
+ * (HYPER_OP_LOG_RING_CONFIG) has a ring of ring_size bytes (a power of two)
+ * and an entry in one control array (struct igloo_ring_ctl) of ring_ncpus
+ * entries (the highest present CPU + 1; other entries stay zero), both
+ * linear-map memory with a fixed guest-physical address, allocated once.
+ * The config reply tells the host where they are. Total ring memory is
+ * capped (ring_alloc: the per-CPU size shrinks to fit, and on allocation
+ * failure), and the reply flags say so. A CPU without a ring (hot-added
+ * later) sends each record directly. Records (format: syscalls_hc.h) are
+ * appended whole and may wrap.
  *
  * Append (ring_append) is reserve-then-commit with preemption off, safe
  * against an append that nests inside it on the same CPU (an interrupt, an
  * NMI-free probe handler): space is reserved with cmpxchg on the CPU's
  * reserve offset, the record is copied, and only the outermost append on the
  * CPU publishes head, as the reserve offset at that moment, so head never
- * covers a record that is still being written. If the ring is full the record
- * is dropped and ctl->dropped counts it; its seq is gone too, so the host
- * sees the gap. Records that cannot be reconstructed later (socket and
- * signal observations, exec snapshots) go directly to the host instead.
+ * covers a record that is still being written. The record's seq is taken in
+ * the same interrupts-off section as its reserve, so on each CPU in-ring
+ * order is seq order: a nested append reserves and takes its seq after the
+ * outer one, and is published with it. If the ring is full the record is
+ * dropped and ctl->dropped counts it; it takes no seq. Records that cannot be
+ * reconstructed later (socket and signal observations, exec snapshots) go
+ * directly to the host instead, with a seq taken at that point.
  *
  * The host always reads [tail, head) from guest-physical memory and
  * advances tail. In both modes it drains all CPUs by seq at shutdown, on
@@ -36,6 +44,7 @@
 #include <linux/reboot.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
+#include <linux/mm.h>
 #include <linux/smp.h>
 #include <linux/version.h>
 #include <asm/io.h>
@@ -71,6 +80,7 @@ static DEFINE_PER_CPU(struct ring_cpu, ring_cpus);
 
 static struct igloo_ring_ctl *ring_ctl;     /* published last, with ring_mode */
 static size_t ring_ctl_bytes;
+static u32 ring_ncpus;                      /* entries in ring_ctl */
 static u32 ring_size;
 static int ring_mode;                       /* enum igloo_ring_mode */
 static u32 ring_doorbell_at = U32_MAX;      /* bytes waiting */
@@ -109,37 +119,71 @@ static void ring_copy_in(struct ring_cpu *rc, u32 at, const void *rec, u32 len)
 static void ring_doorbell(int cpu, int reason);
 static void ring_test_record(u32 nest);
 
-/* Append one record to this CPU's ring. Any context. */
-static bool ring_append(const void *rec, u32 len, bool flush, bool direct_on_full)
+enum ring_append_result {
+    RING_APPENDED,
+    RING_FULL,      /* dropped, or (direct_on_full) to be sent directly */
+    RING_NO_RING,   /* this CPU has no ring: send directly */
+};
+
+void igloo_rec_stamp_seq(void *rec)
+{
+    put_unaligned_le64(igloo_rec_next_seq(), (u8 *)rec + 8);
+}
+
+/*
+ * Append one record to this CPU's ring. Any context. With @stamp, the record's
+ * seq is written here: when it is reserved (in-ring order is seq order), or
+ * when it is to be sent directly instead (no ring, or full and
+ * @direct_on_full). A dropped record takes no seq.
+ */
+static int ring_append(u8 *rec, u32 len, bool flush, bool direct_on_full, bool stamp)
 {
     struct ring_cpu *rc;
     struct igloo_ring_ctl *ctl;
-    u32 res, used, h;
+    u32 res = 0, used, h;
     unsigned long flags;
-    bool ok = false, notify = false;
-    int cpu;
+    bool notify = false, full = false;
+    int cpu, ret = RING_FULL;
 
     preempt_disable();
     cpu = smp_processor_id();
     rc = this_cpu_ptr(&ring_cpus);
     ctl = rc->ctl;
+    if (!ctl) {
+        if (stamp)
+            igloo_rec_stamp_seq(rec);
+        preempt_enable();
+        return RING_NO_RING;
+    }
     rc->nest++;
     barrier();
     if (rc->nest > 1)
         ctl->nested++;
-    if (len > ctl->size)
+    /* The reserve and the seq form one section: an interrupt cannot take a
+     * later seq at an earlier ring position. */
+    local_irq_save(flags);
+    if (len > ctl->size) {
+        full = true;
+    } else {
+        do {
+            res = READ_ONCE(rc->reserve);
+            used = res - READ_ONCE(ctl->tail);
+            if (used > ctl->size || len > ctl->size - used) {
+                full = true;
+                break;
+            }
+        } while (cmpxchg(&rc->reserve, res, res + len) != res);
+    }
+    if (stamp && (!full || direct_on_full))
+        igloo_rec_stamp_seq(rec);
+    local_irq_restore(flags);
+    if (full)
         goto drop;
-    do {
-        res = READ_ONCE(rc->reserve);
-        used = res - READ_ONCE(ctl->tail);
-        if (used > ctl->size || len > ctl->size - used)
-            goto drop;
-    } while (cmpxchg(&rc->reserve, res, res + len) != res);
     ring_copy_in(rc, res, rec, len);
     igloo_ring_mid_append();
     if (unlikely(READ_ONCE(ring_test_flags) & IGLOO_RING_TEST_NEST) && rc->nest == 1)
         ring_test_record(rc->nest);
-    ok = true;
+    ret = RING_APPENDED;
     atomic_long_inc(&ring_records);
     goto commit;
 drop:
@@ -177,13 +221,12 @@ commit:
     if (notify)
         ring_doorbell(cpu, flush ? IGLOO_RING_DB_FLUSH : IGLOO_RING_DB_WATERMARK);
     preempt_enable();
-    return ok;
+    return ret;
 }
 
-static void rec_emit(const void *rec, u32 len, enum igloo_delivery delivery, bool direct_on_full)
+static void rec_emit(void *rec, u32 len, enum igloo_delivery delivery, bool direct_on_full)
 {
-    int mode;
-    bool queued;
+    int mode, ret;
 
     /* Exit waits for admitted producers before the final kick. Further
      * records take the direct path without touching the rings. */
@@ -196,24 +239,25 @@ static void rec_emit(const void *rec, u32 len, enum igloo_delivery delivery, boo
         /* In both ring modes the host drains committed predecessors under
          * its delivery lock before dispatching this synchronous record. */
         rcu_read_unlock();
+        igloo_rec_stamp_seq(rec);
         igloo_hypercall4(IGLOO_HYP_LOG_RECORDS, (unsigned long)rec, len, 0, 0);
         return;
     }
-    queued = ring_append(rec, len, delivery == IGLOO_DELIVERY_FLUSH, direct_on_full);
+    ret = ring_append(rec, len, delivery == IGLOO_DELIVERY_FLUSH, direct_on_full, true);
     rcu_read_unlock();
     /* The very same record, seq included, as if it had been synchronous. */
-    if (!queued && direct_on_full)
+    if (ret == RING_NO_RING || (ret == RING_FULL && direct_on_full))
         igloo_hypercall4(IGLOO_HYP_LOG_RECORDS, (unsigned long)rec, len, 0, 0);
 }
 
-void igloo_rec_emit(const void *rec, u32 len, enum igloo_delivery delivery)
+void igloo_rec_emit(void *rec, u32 len, enum igloo_delivery delivery)
 {
     rec_emit(rec, len, delivery, false);
 }
 
 /* A snapshot that cannot be reconstructed later (an exec entry): on a full
  * ring deliver it directly instead of dropping it. */
-void igloo_rec_emit_snapshot(const void *rec, u32 len, enum igloo_delivery delivery)
+void igloo_rec_emit_snapshot(void *rec, u32 len, enum igloo_delivery delivery)
 {
     rec_emit(rec, len, delivery, true);
 }
@@ -250,14 +294,15 @@ static bool emit_observation(u8 *buf, u32 len, u16 type, u32 tgid, u32 tid)
     put_unaligned_le16(IGLOO_REC_MAGIC_VER, buf);
     put_unaligned_le16(type, buf + 2);
     put_unaligned_le32(len, buf + 4);
-    put_unaligned_le64(igloo_rec_next_seq(), buf + 8);
     put_unaligned_le64(local_clock(), buf + 16);
     put_unaligned_le32(tgid, buf + 24);
     put_unaligned_le32(tid, buf + 28);
-    queued = ring_append(buf, len, true, true);
+    /* ring_append stamps the seq, also for the direct path. */
+    queued = ring_append(buf, len, true, true, true) == RING_APPENDED;
     rcu_read_unlock();
-    /* A lost close or crash cannot be reconstructed. On pressure deliver
-     * the very same sequence directly, not a drop plus a legacy replay. */
+    /* A lost close or crash cannot be reconstructed. On pressure (or with
+     * no ring on this CPU) deliver it directly, not a drop plus a legacy
+     * replay. */
     if (!queued)
         igloo_hypercall4(IGLOO_HYP_LOG_RECORDS, (unsigned long)buf, len, 0, 0);
     return true;
@@ -353,9 +398,17 @@ static struct notifier_block ring_panic_nb = {
     .priority = INT_MAX,
 };
 
+static bool ring_quiesce(void);
+
+/*
+ * An in-place reset (reboot) reuses this memory for the next kernel. Stop
+ * every producer first, then hand everything over: after the REBOOT doorbell
+ * nothing is appended, so the host can stop reading the rings for good.
+ */
 static int ring_reboot_event(struct notifier_block *nb, unsigned long ev, void *p)
 {
-    ring_kick(IGLOO_RING_DB_REBOOT);
+    if (ring_quiesce())
+        ring_kick(IGLOO_RING_DB_REBOOT);
     return NOTIFY_DONE;
 }
 
@@ -389,10 +442,18 @@ static void ring_timer_fn(unsigned long data)
 static void ring_test_record(u32 nest)
 {
     u8 buf[IGLOO_REC_HDR_LEN + 16 + 4 * RING_TEST_MAX_WORDS];
-    u64 seq = igloo_rec_next_seq();
-    u32 n = 2 * (1 + (u32)(seq % (RING_TEST_MAX_WORDS / 2)));
-    u32 len = IGLOO_REC_HDR_LEN + 16 + 4 * n, csum = (u32)seq, i, w;
+    unsigned long flags;
+    u64 seq;
+    u32 n, len, csum, i, w;
     u8 *b = buf + IGLOO_REC_HDR_LEN;
+
+    /* The seq is taken before the reserve: keep interrupts off across both,
+     * so no IRQ append lands earlier in the ring with a larger seq. */
+    local_irq_save(flags);
+    seq = igloo_rec_next_seq();
+    n = 2 * (1 + (u32)(seq % (RING_TEST_MAX_WORDS / 2)));
+    len = IGLOO_REC_HDR_LEN + 16 + 4 * n;
+    csum = (u32)seq;
 
     put_unaligned_le16(IGLOO_REC_MAGIC_VER, buf);
     put_unaligned_le16(IGLOO_REC_TEST, buf + 2);
@@ -410,7 +471,8 @@ static void ring_test_record(u32 nest)
     put_unaligned_le32(nest, b + 4);
     put_unaligned_le32(n, b + 8);
     put_unaligned_le32(csum, b + 12);
-    ring_append(buf, len, false, false);
+    ring_append(buf, len, false, false, false);  /* words derive from its seq */
+    local_irq_restore(flags);
 }
 
 static enum hrtimer_restart ring_tick_fn(struct hrtimer *t)
@@ -507,24 +569,27 @@ static void ring_free(void)
     if (ring_ctl)
         free_pages_exact(ring_ctl, ring_ctl_bytes);
     ring_ctl = NULL;
+    ring_ncpus = 0;
+    ring_size = 0;
 }
 
-static int ring_alloc(u32 size)
+static int ring_alloc_size(u32 size, u32 ncpus)
 {
     struct igloo_ring_ctl *ctl;
     int cpu;
 
-    if (size < 4096 || size > (1u << 20) || (size & (size - 1)))
-        return -EINVAL;
-    ring_ctl_bytes = PAGE_ALIGN(nr_cpu_ids * sizeof(*ctl));
-    ctl = alloc_pages_exact(ring_ctl_bytes, GFP_KERNEL | __GFP_ZERO);
+    ring_ctl_bytes = PAGE_ALIGN(ncpus * sizeof(*ctl));
+    ctl = alloc_pages_exact(ring_ctl_bytes, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
     if (!ctl)
         return -ENOMEM;
     ring_size = size;
-    for_each_possible_cpu(cpu) {
+    for_each_present_cpu(cpu) {
         struct ring_cpu *rc = per_cpu_ptr(&ring_cpus, cpu);
-        u8 *data = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO);
+        u8 *data;
 
+        if (cpu >= ncpus)
+            break;
+        data = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
         if (!data) {
             ring_ctl = ctl;
             ring_free();
@@ -539,8 +604,45 @@ static int ring_alloc(u32 size)
         ctl[cpu].data_pa = virt_to_phys(data);
         ctl[cpu].data_va = (unsigned long)data;
     }
+    ring_ncpus = ncpus;
     smp_wmb();
     ring_ctl = ctl;
+    return 0;
+}
+
+/*
+ * Rings for the CPUs present now, at most RING_MEM_CAP bytes (or 1/32 of
+ * RAM) in all: the per-CPU size halves (down to 4 KiB) to fit the cap, and
+ * again on allocation failure. Sets IGLOO_RING_F_SIZE_REDUCED in @flags if
+ * the size is below the one asked for.
+ */
+#define RING_MEM_CAP (16u << 20)
+static int ring_alloc(u32 size, u32 *flags)
+{
+    struct sysinfo si;
+    u64 cap;
+    u32 n = 0, top = 0, want = size;
+    int cpu;
+
+    if (size < 4096 || size > (1u << 20) || (size & (size - 1)))
+        return -EINVAL;
+    for_each_present_cpu(cpu) {
+        n++;
+        top = cpu + 1;
+    }
+    if (!n)
+        return -ENODEV;
+    si_meminfo(&si);
+    cap = min_t(u64, RING_MEM_CAP, (u64)si.totalram * si.mem_unit / 32);
+    while (size > 4096 && (u64)n * size > cap)
+        size >>= 1;
+    while (ring_alloc_size(size, top)) {
+        if (size <= 4096)
+            return -ENOMEM;
+        size >>= 1;
+    }
+    if (size < want)
+        *flags |= IGLOO_RING_F_SIZE_REDUCED;
     return 0;
 }
 
@@ -553,6 +655,8 @@ void handle_op_log_ring_config(portal_region *mem_region)
 {
     struct igloo_ring_config *c = (void *)PORTAL_DATA(mem_region);
     struct igloo_ring_config in;
+    u32 flags = IGLOO_RING_F_SEQ_AT_RESERVE;
+    int err;
 
     mem_region->header.op = HYPER_RESP_WRITE_FAIL;
     if (mem_region->header.size < sizeof(in))
@@ -568,8 +672,27 @@ void handle_op_log_ring_config(portal_region *mem_region)
         pr_warn_ratelimited("igloo: log ring configuration refused after activation or shutdown\n");
         goto out;
     }
-    if (in.mode != IGLOO_RING_OFF && ring_alloc(in.size ? in.size : 65536))
-        goto out;
+    if (in.mode != IGLOO_RING_OFF) {
+        err = ring_alloc(in.size ? in.size : 65536, &flags);
+        if (err == -EINVAL)
+            goto out;
+        if (err) {
+            /* Visible to the host: records stay direct, and a later
+             * config may try again. */
+            pr_warn("igloo: log ring allocation failed (%d); records stay direct\n", err);
+            in.mode = IGLOO_RING_OFF;
+            in.ncpus = 0;
+            in.ctl_stride = sizeof(struct igloo_ring_ctl);
+            in.ctl_pa = 0;
+            in.ctl_va = 0;
+            in.size_out = 0;
+            in.flags = IGLOO_RING_F_ALLOC_FAILED;
+            memcpy(c, &in, sizeof(in));
+            mem_region->header.size = sizeof(in);
+            mem_region->header.op = HYPER_RESP_READ_OK;
+            goto out;
+        }
+    }
     if (ring_size) {
         u32 pct = in.doorbell_pct ? in.doorbell_pct : 75;
 
@@ -596,11 +719,12 @@ void handle_op_log_ring_config(portal_region *mem_region)
     if (in.mode != IGLOO_RING_OFF && (in.test_flags & IGLOO_RING_TEST_TICK))
         ring_tick_start(in.tick_us);
 
-    in.ncpus = ring_ctl ? nr_cpu_ids : 0;
+    in.ncpus = ring_ctl ? ring_ncpus : 0;
     in.ctl_stride = sizeof(struct igloo_ring_ctl);
     in.ctl_pa = ring_ctl ? virt_to_phys(ring_ctl) : 0;
     in.ctl_va = (unsigned long)ring_ctl;
     in.size_out = ring_size;
+    in.flags = flags;
     memcpy(c, &in, sizeof(in));
     mem_region->header.size = sizeof(in);
     mem_region->header.op = HYPER_RESP_READ_OK;
@@ -608,14 +732,18 @@ out:
     mutex_unlock(&ring_config_lock);
 }
 
-/* Process context. Keep the allocation and tail ownership intact for the
- * host's final read, but quiesce every guest producer and timer first. */
-void igloo_ring_exit(void)
+/*
+ * Process context. Stop every guest producer and timer, keeping the
+ * allocation and tail ownership intact for the host's final read. Returns
+ * false if that was already done (module exit after a reboot, or the other
+ * way around).
+ */
+static bool ring_quiesce(void)
 {
     mutex_lock(&ring_config_lock);
     if (ring_stopping) {
         mutex_unlock(&ring_config_lock);
-        return;
+        return false;
     }
     WRITE_ONCE(ring_stopping, true);
     mutex_unlock(&ring_config_lock);
@@ -630,10 +758,20 @@ void igloo_ring_exit(void)
         del_timer_sync(&ring_timer);
         ring_timer_set = false;
     }
+    /* Wait for admitted producers (they append under rcu_read_lock). */
+    synchronize_rcu();
+    return true;
+}
+
+void igloo_ring_exit(void)
+{
+    bool kick = ring_quiesce();
+
     if (ring_notifiers_on) {
         atomic_notifier_chain_unregister(&panic_notifier_list, &ring_panic_nb);
         unregister_reboot_notifier(&ring_reboot_nb);
+        ring_notifiers_on = false;
     }
-    synchronize_rcu();
-    ring_kick(IGLOO_RING_DB_EXIT);
+    if (kick)
+        ring_kick(IGLOO_RING_DB_EXIT);
 }
