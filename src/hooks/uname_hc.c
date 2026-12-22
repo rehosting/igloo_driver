@@ -14,36 +14,26 @@
 
 void igloo_hc_newuname(struct new_utsname *name);
 
-static void make_igloo_utsname(char *buf, struct new_utsname *name){
-	char *token, *str;
+/*
+ * Apply the host's override: comma-separated fields in struct new_utsname
+ * order, where "none" keeps the kernel's value. The host ends the string with a
+ * comma too, so there is one more (empty) token than there are fields.
+ */
+static void make_igloo_utsname(char *buf, struct new_utsname *name)
+{
+	char *const fields[] = {
+		name->sysname, name->nodename, name->release,
+		name->version, name->machine, name->domainname,
+	};
+	char *token;
 	int i;
-	char *array[6];
 
-	str = kstrdup(buf, GFP_KERNEL);
-
-	i = 0;
-	while ((token = strsep(&str, ",")) != NULL){
-		array[i] = kstrdup(token, GFP_KERNEL);
-
-		if (strcmp(array[i], "none") == 0) {
-			i++;
+	for (i = 0; i < ARRAY_SIZE(fields) && (token = strsep(&buf, ",")) != NULL; i++) {
+		if (strcmp(token, "none") == 0)
 			continue;
-		}
-
-		if (i == 0)
-			memcpy(name->sysname, array[i], sizeof(char) * 65);
-		else if (i == 1)
-			memcpy(name->nodename, array[i], sizeof(char) * 65);
-		else if (i == 2)
-			memcpy(name->release, array[i], sizeof(char) * 65);
-		else if (i == 3)
-			memcpy(name->version, array[i], sizeof(char) * 65);
-		else if (i == 4)
-			memcpy(name->machine, array[i], sizeof(char) * 65);
-		else if (i == 5)
-			memcpy(name->domainname, array[i], sizeof(char) * 65);
-
-		i += 1;
+		/* All of *name goes to user space: leave nothing after the NUL. */
+		memset(fields[i], 0, __NEW_UTS_LEN + 1);
+		memcpy(fields[i], token, strnlen(token, __NEW_UTS_LEN));
 	}
 }
 
@@ -64,8 +54,10 @@ void igloo_hc_newuname(struct new_utsname *name){
 		    x += (int)buf[idx];
 	    }
     }
-	if (rv == 1)
+	if (rv == 1) {
+		buf[sizeof(buf) - 1] = '\0';
 		make_igloo_utsname(buf, name);
+	}
 	if (rv == 0xDEADBEEF)
 		printk_once(KERN_INFO "Failed to create custom igloo utsname string");
 }
