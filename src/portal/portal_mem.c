@@ -60,8 +60,65 @@ bool igloo_is_kernel_addr(unsigned long addr)
 #endif
 }
 
+/*
+ * MIPS and LoongArch kernels do not recover from every bad kernel access, even
+ * in the fault-safe copies below. An address that no segment implements raises
+ * an address error, and one that is mapped straight to a physical address with
+ * no memory behind it a bus or address error, not a page fault. Tell those
+ * apart first; any other kernel address is left to the copy. (The uncached
+ * windows are let through: device registers are read there.)
+ */
+#if defined(CONFIG_MIPS) || (defined(CONFIG_LOONGARCH) && defined(CONFIG_64BIT))
+static bool igloo_kernel_addr_exists(unsigned long addr)
+{
+#ifdef CONFIG_MIPS
+#ifdef CONFIG_64BIT
+    if (addr < XKPHYS)
+        return false;
+    if (addr < XKSEG) {
+        /* a cache mode in bits 59-61, then the physical address, of at least
+         * 36 bits on every such CPU; ours have no memory above that */
+        unsigned long phys = (addr << 5) >> 5;
+
+        if (phys >> 36)
+            return false;
+        return addr >> 59 != PAGE_OFFSET >> 59 || pfn_valid(PFN_DOWN(phys));
+    }
+    if (addr < CKSEG0)              /* vmalloc; the last 2 GB are not there */
+        return addr - XKSEG < (1UL << cpu_vmbits) - (1UL << 31);
+#endif
+    if (addr >= CKSEG0 && addr < CKSEG1)
+        return pfn_valid(PFN_DOWN(CPHYSADDR(addr)));
+    return true;
+#else
+    if (addr >> 60 == CACHE_BASE >> 60)
+        return !((addr << 4) >> (DMW_PABITS + 4)) &&
+               pfn_valid(PFN_DOWN(addr & TO_PHYS_MASK));
+    if (addr >> 60 == 0x8 || addr >> 60 == 0xa)         /* uncached */
+        return !((addr << 4) >> (DMW_PABITS + 4));
+    return addr >= -(1UL << cpu_vabits);                /* translated */
+#endif
+}
+
+static bool igloo_kernel_range_exists(unsigned long addr, size_t size)
+{
+    unsigned long last = addr + size - 1;
+
+    /* At most a page: no gap fits between the two ends. */
+    return !size || (last >= addr && igloo_kernel_addr_exists(addr) &&
+                     igloo_kernel_addr_exists(last));
+}
+#else
+static bool igloo_kernel_range_exists(unsigned long addr, size_t size)
+{
+    return true;
+}
+#endif
+
 static long igloo_kernel_read_nofault(void *dst, const void *src, size_t size)
 {
+    if (!igloo_kernel_range_exists((unsigned long)src, size))
+        return -EFAULT;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
     return copy_from_kernel_nofault(dst, src, size);
 #else
@@ -69,8 +126,36 @@ static long igloo_kernel_read_nofault(void *dst, const void *src, size_t size)
 #endif
 }
 
+/*
+ * Copy a string from a kernel address that may be bad, up to size - 1
+ * characters, and terminate it. Returns its length, or -EFAULT if a byte of it
+ * can't be read. Reads at most to the end of the 64-byte line that holds the
+ * NUL. (The kernel's own strncpy_from_kernel_nofault() is not exported.)
+ */
+static long igloo_kernel_read_str(char *dst, const char *src, size_t size)
+{
+    size_t done = 0;
+
+    while (done < size - 1) {
+        size_t chunk = min_t(size_t, size - 1 - done,
+                             64 - ((unsigned long)(src + done) & 63));
+        char *nul;
+
+        if (igloo_kernel_read_nofault(dst + done, src + done, chunk))
+            return -EFAULT;
+        nul = memchr(dst + done, '\0', chunk);
+        if (nul)
+            return nul - dst;
+        done += chunk;
+    }
+    dst[done] = '\0';
+    return done;
+}
+
 static long igloo_kernel_write_nofault(void *dst, const void *src, size_t size)
 {
+    if (!igloo_kernel_range_exists((unsigned long)dst, size))
+        return -EFAULT;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
     return copy_to_kernel_nofault(dst, src, size);
 #else
@@ -281,50 +366,18 @@ void handle_op_read_str(portal_region *mem_region)
     igloo_pr_debug("igloo: Handling HYPER_OP_READ_STR: addr=%#lx, max_size=%lu\n", addr, max_size);
 
     if (igloo_is_kernel_addr(addr)) {
-        // Handle kernel string - use strlcpy with safety checks
         igloo_pr_debug("igloo: Reading string from kernel address %#lx\n", addr);
-        
-        if (!virt_addr_valid((void *)addr)) {
-            igloo_pr_debug("igloo: Invalid kernel address %#lx\n", addr);
+
+        copied = -EFAULT;
+        if (virt_addr_valid((void *)addr))
+            copied = igloo_kernel_read_str(buf, (const char *)addr, max_size);
+        if (copied < 0) {
+            igloo_pr_debug("igloo: Cannot read kernel address %#lx\n", addr);
             mem_region->header.op = HYPER_RESP_READ_FAIL;
             mem_region->header.size = 0;
             return;
         }
-        
-        // For kernel addresses, we'll use pagefault_disable/enable for safety
-        {
-            unsigned long flags;
-            local_irq_save(flags);
-            pagefault_disable();
-            // Try reading the first byte to check for access
-            buf[0] = *((const char *)addr);
-            pagefault_enable();
-            local_irq_restore(flags);
-        }
-        
-        // Safely copy the kernel string with pagefault protection
-        {
-            unsigned long flags;
-            local_irq_save(flags);
-            pagefault_disable();
-            
-            // First calculate the string length (up to max_size)
-            copied = strnlen((const char *)addr, max_size);
-            
-            if (copied == max_size) {
-                // String is longer than or equal to max_size
-                memcpy(buf, (const char *)addr, max_size - 1);
-                buf[max_size - 1] = '\0';
-                copied = max_size - 1;
-            } else {
-                // String fits in buffer
-                memcpy(buf, (const char *)addr, copied + 1); // Include null terminator
-            }
-            
-            pagefault_enable();
-            local_irq_restore(flags);
-        }
-        
+
         igloo_pr_debug("igloo: Read kernel string (len=%zd)\n", copied);
         mem_region->header.size = (copied);
         mem_region->header.op = (HYPER_RESP_READ_OK);
@@ -395,7 +448,9 @@ void portal_read_ptr_array(portal_region *mem_region, bool user_only)
     while (buf_offset < max_buf) {
         // Read pointer from user or kernel
         if (!user_only && igloo_is_kernel_addr((unsigned long)user_ptr_array)) {
-            user_ptr = *(unsigned long *)user_ptr_array;
+            if (igloo_kernel_read_nofault(&user_ptr, (void *)user_ptr_array,
+                                          sizeof(user_ptr)))
+                break;
         } else {
             // For user addresses, handle 32-bit vs 64-bit
             if (is_32bit) {
@@ -417,8 +472,8 @@ void portal_read_ptr_array(portal_region *mem_region, bool user_only)
 
         // Read string from pointer
         if (!user_only && igloo_is_kernel_addr(user_ptr)) {
-            strncpy(tmp, (const char *)user_ptr, sizeof(tmp) - 1);
-            tmp[sizeof(tmp) - 1] = '\0';
+            if (igloo_kernel_read_str(tmp, (const char *)user_ptr, sizeof(tmp)) < 0)
+                break;
         } else {
             ret = strncpy_from_user(tmp, (const char __user *)user_ptr, sizeof(tmp) - 1);
             if (ret < 0) break;
