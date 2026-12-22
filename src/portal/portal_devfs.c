@@ -16,7 +16,6 @@
 #include <linux/timer.h>       // Required for timer_list/timer_setup/mod_timer (periodic poll heartbeat)
 #include <linux/jiffies.h>     // Required for msecs_to_jiffies() (periodic poll heartbeat)
 #include <linux/shmem_fs.h>    // Required for shmem_kernel_file_setup()
-#include <linux/vmalloc.h>     // Required for kvzalloc/vzalloc()
 #include <linux/blkdev.h>
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 14, 0)
 #include <linux/genhd.h>
@@ -121,9 +120,6 @@ static struct class *portal_class = NULL;
  * -------------------------------------------------------------------------
  */
 
-// --- Forward declaration for the hypercall bridge (defined in portal_procfs.c) ---
-extern ssize_t igloo_fetch_mmap_page(struct file *file, void *buffer, loff_t offset, size_t size);
-
 static struct portal_devfs_entry *find_devfs_entry_by_devt(dev_t devt)
 {
     struct portal_devfs_entry *entry;
@@ -160,58 +156,11 @@ static char *portal_devnode(struct device *dev, umode_t *mode)
 
 static void igloo_devfs_flush_shm_to_hypervisor(struct file *file, struct portal_devfs_entry *pe)
 {
-    void *buffer;
-    loff_t size;
-    ssize_t bytes;
-    loff_t pos = 0;
-
     if (!pe || !pe->shm_file) return;
     if (!file->f_op || !file->f_op->write) return; // Python didn't provide a write hook
 
     mutex_lock(&pe->shm_lock);
-    
-    // Get the exact size of the shared memory file
-    size = i_size_read(file_inode(pe->shm_file));
-    if (size <= 0) goto unlock;
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
-    buffer = kvzalloc(size, GFP_KERNEL);
-#else
-    buffer = vzalloc(size);
-#endif
-
-    if (buffer) {
-        // 1. Read the modified data from the hidden RAM file
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
-        bytes = kernel_read(pe->shm_file, buffer, size, &pos);
-#else
-        mm_segment_t old_fs = get_fs();
-        set_fs(KERNEL_DS);
-        bytes = vfs_read(pe->shm_file, (char __user *)buffer, size, &pos);
-        set_fs(old_fs);
-#endif
-
-        // 2. Push it back to the Python plugin via the trampoline
-        if (bytes > 0) {
-            pos = 0;
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
-            old_fs = get_fs();
-            set_fs(KERNEL_DS);
-            file->f_op->write(file, (const char __user *)buffer, bytes, &pos);
-            set_fs(old_fs);
-#else
-            file->f_op->write(file, (const char __user *)buffer, bytes, &pos);
-#endif
-        }
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
-        kvfree(buffer);
-#else
-        vfree(buffer);
-#endif
-    }
-
-unlock:
+    igloo_shm_flush(file, pe->shm_file);
     mutex_unlock(&pe->shm_lock);
 }
 
@@ -271,29 +220,12 @@ static int igloo_devfs_proxy_mmap(struct file *file, struct vm_area_struct *vma)
 #endif
         
         if (!IS_ERR(shm_file)) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
-            void *buffer = kvzalloc(size, GFP_KERNEL);
-#else
-            void *buffer = vzalloc(size);
-#endif
-            if (buffer) {
-                ssize_t bytes = igloo_fetch_mmap_page(file, buffer, 0, size);
-                if (bytes > 0) {
-                    loff_t pos = 0;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
-                    kernel_write(shm_file, buffer, bytes, &pos);
-#else
-                    mm_segment_t old_fs = get_fs();
-                    set_fs(KERNEL_DS);
-                    vfs_write(shm_file, (char __user *)buffer, bytes, &pos);
-                    set_fs(old_fs);
-#endif
-                }
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
-                kvfree(buffer);
-#else
-                vfree(buffer);
-#endif
+            ret = igloo_shm_seed(file, shm_file, size);
+            if (ret) {
+                // Not cached, so the next mmap() starts over
+                mutex_unlock(&pe->shm_lock);
+                fput(shm_file);
+                return ret;
             }
             pe->shm_file = shm_file;
         }
