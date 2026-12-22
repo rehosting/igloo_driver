@@ -15,6 +15,11 @@
 #include <linux/vmalloc.h>     // Required for vzalloc()
 #include <linux/err.h>
 #include <linux/kprobes.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+#include <linux/sched/signal.h> // fatal_signal_pending()
+#else
+#include <linux/sched.h>
+#endif
 #include <linux/magic.h>       // PROC_SUPER_MAGIC
 
 #include "../args.h"
@@ -55,10 +60,7 @@ static struct kretprobe proc_tgid_base_lookup_probe;
 static void igloo_remove_proc_entry(const char *name, struct proc_dir_entry *parent);
 int igloo_proxy_mmap(struct file *file, struct vm_area_struct *vma);
 
-// --- Forward declaration for the hypercall bridge ---
-extern ssize_t igloo_fetch_mmap_page(struct file *file, void *buffer, loff_t offset, size_t size);
-
-ssize_t igloo_fetch_mmap_page(struct file *file, void *buffer, loff_t offset, size_t size)
+static ssize_t igloo_fetch_mmap_page(struct file *file, void *buffer, loff_t offset, size_t size)
 {
     loff_t pos = offset;
     ssize_t ret;
@@ -83,6 +85,218 @@ ssize_t igloo_fetch_mmap_page(struct file *file, void *buffer, loff_t offset, si
 #endif
 
     return ret;
+}
+
+static void *igloo_shm_stage_try(size_t size, gfp_t gfp)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
+    return kvzalloc(size, gfp);
+#else
+    return __vmalloc(size, gfp | __GFP_HIGHMEM | __GFP_ZERO, PAGE_KERNEL);
+#endif
+}
+
+/*
+ * Staging buffer for a mapping of *@size bytes; *@size becomes the size of the
+ * buffer. Up to IGLOO_SHM_STAGE_MAX that is the whole mapping if the memory is
+ * there, otherwise IGLOO_SHM_STAGE_MIN.
+ */
+static void *igloo_shm_stage_alloc(size_t *size)
+{
+    void *buffer;
+
+    if (*size > IGLOO_SHM_STAGE_MIN && *size <= IGLOO_SHM_STAGE_MAX) {
+        buffer = igloo_shm_stage_try(*size, GFP_KERNEL | __GFP_NOWARN);
+        if (buffer)
+            return buffer;
+    }
+    *size = min_t(size_t, *size, IGLOO_SHM_STAGE_MIN);
+    return igloo_shm_stage_try(*size, GFP_KERNEL);
+}
+
+static void igloo_shm_stage_free(void *buffer)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
+    kvfree(buffer);
+#else
+    vfree(buffer);
+#endif
+}
+
+/*
+ * Seed a new shmem backing file from the pseudofile's modeled read, one staging
+ * buffer at a time. A read that returns less than asked is the end of the data,
+ * and so is an error at offset 0 (a model with no read returns -EINVAL); the
+ * rest of the sparse file reads as zeros.
+ *
+ * Anything else that stops the copy is returned as an error, and the caller
+ * must drop the file: it is cached for the life of the device, so a partly
+ * seeded one would be served to every later mapping, and its zeros written back
+ * over the host's data. That includes a read error after data was read.
+ */
+int igloo_shm_seed(struct file *file, struct file *shm_file, size_t size)
+{
+    size_t stage_sz = size;
+    size_t off = 0;
+    void *buffer = igloo_shm_stage_alloc(&stage_sz);
+    int err = 0;
+
+    if (!buffer)
+        return -ENOMEM;
+
+    while (off < size) {
+        size_t chunk = min_t(size_t, size - off, stage_sz);
+        loff_t pos = off;
+        ssize_t bytes, written;
+
+        if (fatal_signal_pending(current)) {
+            err = -EINTR;
+            break;
+        }
+
+        bytes = igloo_fetch_mmap_page(file, buffer, off, chunk);
+        if (bytes < 0 && off) {
+            pr_warn_ratelimited("igloo: mmap of %pD2 failed: modeled read at offset %zu returned %zd\n",
+                                file, off, bytes);
+            err = bytes >= -MAX_ERRNO ? bytes : -EIO;
+            break;
+        }
+        if (bytes <= 0)
+            break;
+        // A model may claim more than it was asked for; the buffer is @chunk long
+        bytes = min_t(ssize_t, bytes, chunk);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+        written = kernel_write(shm_file, buffer, bytes, &pos);
+#else
+        {
+            // vfs_write handles the write vs write_iter abstraction
+            mm_segment_t old_fs = get_fs();
+            set_fs(KERNEL_DS);
+            written = vfs_write(shm_file, (char __user *)buffer, bytes, &pos);
+            set_fs(old_fs);
+        }
+#endif
+        if (written != bytes) {
+            // Short: a fatal signal, or no memory for the next page
+            if (written < 0)
+                err = written;
+            else
+                err = fatal_signal_pending(current) ? -EINTR : -ENOMEM;
+            break;
+        }
+        if ((size_t)bytes < chunk)
+            break;
+        off += chunk;
+        cond_resched();
+    }
+
+    igloo_shm_stage_free(buffer);
+    return err;
+}
+
+/*
+ * Offset of the first data at or after @off in the backing file, or @size if
+ * only holes are left.
+ *
+ * Calls ->llseek directly: on 4.10 a file from shmem_file_setup() has no
+ * FMODE_LSEEK, so vfs_llseek() returns -ESPIPE. If the seek is missing or fails
+ * for any reason but "no more data", report @off as data: copying a hole is
+ * slow, but not copying data would lose the guest's writes.
+ */
+static loff_t igloo_shm_next_data(struct file *shm_file, loff_t off, loff_t size)
+{
+    loff_t data;
+
+    if (!shm_file->f_op->llseek)
+        return off;
+    data = shm_file->f_op->llseek(shm_file, off, SEEK_DATA);
+    if (data == -ENXIO)
+        return size;
+    if (data < off) {
+        pr_warn_once("igloo: SEEK_DATA on an mmap backing file returned %lld; copying all of it\n", data);
+        return off;
+    }
+    return min(data, size);
+}
+
+/*
+ * Push the shmem backing file back through the pseudofile's modeled write, one
+ * staging buffer at a time, each at its own offset. Stops at the first error.
+ * The caller holds the entry's shm_lock and has checked f_op->write.
+ *
+ * Buffers that would hold only holes are skipped: nothing was seeded or stored
+ * there. Besides the host calls, that saves guest memory: a 4.10 kernel
+ * allocates the page when the kernel reads a hole in a shmem file, and this
+ * file is never freed.
+ */
+void igloo_shm_flush(struct file *file, struct file *shm_file)
+{
+    loff_t size = i_size_read(file_inode(shm_file));
+    loff_t off = igloo_shm_next_data(shm_file, 0, size);
+    size_t stage_sz = size;
+    ssize_t ret = 0;
+    void *buffer;
+
+    if (off >= size)
+        return;
+
+    buffer = igloo_shm_stage_alloc(&stage_sz);
+    if (!buffer) {
+        off = 0;
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    for (off = 0; off < size; cond_resched()) {
+        loff_t data = igloo_shm_next_data(shm_file, off, size);
+        size_t chunk;
+        loff_t rpos, wpos;
+        ssize_t bytes;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+        mm_segment_t old_fs;
+#endif
+
+        // Skip whole buffers only, so each call is at the same offset every time
+        while (data - off >= stage_sz)
+            off += stage_sz;
+        if (data >= size)
+            break;
+        chunk = min_t(loff_t, size - off, stage_sz);
+        rpos = wpos = off;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+        bytes = kernel_read(shm_file, buffer, chunk, &rpos);
+#else
+        old_fs = get_fs();
+        set_fs(KERNEL_DS);
+        bytes = vfs_read(shm_file, (char __user *)buffer, chunk, &rpos);
+        set_fs(old_fs);
+#endif
+        if (bytes <= 0) {
+            ret = bytes ? bytes : -EIO;
+            break;
+        }
+
+        // The modeled write takes a kernel pointer: the host reads guest
+        // virtual memory directly.
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+        old_fs = get_fs();
+        set_fs(KERNEL_DS);
+        ret = file->f_op->write(file, (const char __user *)buffer, bytes, &wpos);
+        set_fs(old_fs);
+#else
+        ret = file->f_op->write(file, (const char __user *)buffer, bytes, &wpos);
+#endif
+        if (ret < 0)
+            break;
+        off += bytes;
+    }
+
+    igloo_shm_stage_free(buffer);
+out:
+    if (ret < 0)
+        pr_warn_ratelimited("igloo: write-back of mmap of %pD2 stopped at offset %lld of %lld: %zd\n",
+                            file, off, size, ret);
 }
 
 int igloo_proxy_mmap(struct file *file, struct vm_area_struct *vma)
@@ -121,31 +335,12 @@ int igloo_proxy_mmap(struct file *file, struct vm_area_struct *vma)
 #endif
         
         if (!IS_ERR(shm_file)) {
-            // kvzalloc introduced in 4.12. Fall back to vzalloc for older kernels.
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
-            void *buffer = kvzalloc(size, GFP_KERNEL);
-#else
-            void *buffer = vzalloc(size);
-#endif
-            if (buffer) {
-                ssize_t bytes = igloo_fetch_mmap_page(file, buffer, 0, size);
-                if (bytes > 0) {
-                    loff_t pos = 0;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
-                    kernel_write(shm_file, buffer, bytes, &pos);
-#else
-                    // FIX: Use vfs_write to safely handle the write vs write_iter abstraction
-                    mm_segment_t old_fs = get_fs();
-                    set_fs(KERNEL_DS);
-                    vfs_write(shm_file, (char __user *)buffer, bytes, &pos);
-                    set_fs(old_fs);
-#endif
-                }
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
-                kvfree(buffer);
-#else
-                vfree(buffer);
-#endif
+            ret = igloo_shm_seed(file, shm_file, size);
+            if (ret) {
+                // Not cached, so the next mmap() starts over
+                mutex_unlock(&pe->shm_lock);
+                fput(shm_file);
+                return ret;
             }
             // Cache it for the next process!
             pe->shm_file = shm_file;
@@ -196,60 +391,11 @@ static struct proc_dir_entry *find_proc_dir_by_id(int id)
 
 static void igloo_flush_shm_to_hypervisor(struct file *file, struct portal_procfs_entry *pe)
 {
-    void *buffer;
-    loff_t size;
-    ssize_t bytes;
-    loff_t pos = 0;
-
     if (!pe || !pe->shm_file) return;
     if (!file->f_op || !file->f_op->write) return; // Python didn't provide a write hook
 
     mutex_lock(&pe->shm_lock);
-    
-    // Get the exact size of the shared memory file
-    size = i_size_read(file_inode(pe->shm_file));
-    if (size <= 0) goto unlock;
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
-    buffer = kvzalloc(size, GFP_KERNEL);
-#else
-    buffer = vzalloc(size);
-#endif
-
-    if (buffer) {
-        // 1. Read the modified data from the hidden RAM file
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
-        bytes = kernel_read(pe->shm_file, buffer, size, &pos);
-#else
-        mm_segment_t old_fs = get_fs();
-        set_fs(KERNEL_DS);
-        bytes = vfs_read(pe->shm_file, (char __user *)buffer, size, &pos);
-        set_fs(old_fs);
-#endif
-
-        // 2. Push it back to the Python plugin via the trampoline
-        if (bytes > 0) {
-            pos = 0;
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
-            old_fs = get_fs();
-            set_fs(KERNEL_DS);
-            file->f_op->write(file, (const char __user *)buffer, bytes, &pos);
-            set_fs(old_fs);
-#else
-            // In newer kernels, our python hypercall still accepts this kernel pointer 
-            // because dwarffi reads virtual memory seamlessly.
-            file->f_op->write(file, (const char __user *)buffer, bytes, &pos);
-#endif
-        }
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
-        kvfree(buffer);
-#else
-        vfree(buffer);
-#endif
-    }
-
-unlock:
+    igloo_shm_flush(file, pe->shm_file);
     mutex_unlock(&pe->shm_lock);
 }
 
