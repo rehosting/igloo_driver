@@ -39,14 +39,15 @@ enum value_filter_type {
                                             * (an unreadable string counts as "does not") */
 };
 
-/* Value filter structure for complex comparisons */
+/* Value filter structure for complex comparisons. The numbers are 64-bit on
+ * every guest: a 32-bit one has 64-bit syscall arguments too. */
 struct value_filter {
     bool enabled;                    /* Is this filter enabled? */
     enum value_filter_type type;     /* Type of comparison */
-    long value;                      /* Primary value for comparison */
-    long min_value;                  /* Minimum value for range filter */
-    long max_value;                  /* Maximum value for range filter */
-    unsigned long bitmask;           /* Bitmask for bit operations */
+    s64 value;                       /* Primary value for comparison */
+    s64 min_value;                   /* Minimum value for range filter */
+    s64 max_value;                   /* Maximum value for range filter */
+    u64 bitmask;                     /* Bitmask for bit operations */
     char *pattern;                   /* String value for string comparisons */
     u32 pattern_len;                 /* Length of string pattern */
 };
@@ -315,6 +316,14 @@ bool portalcall_fastpath_should_skip(bool is_sendto,
                                      int argc,
                                      const unsigned long args[]);
 
+/*
+ * args[] holds the addresses of the syscall wrapper's parameters. The kernel
+ * declares each one (__SC_LONG) as a long, or as a long long if its type is
+ * one: on a 32-bit kernel, 8 bytes for a loff_t or u64 and 4 for the rest.
+ * Which ones are 8 bytes there is struct syscall_name_info.wide_args.
+ */
+
+/* An argument that is not wide: a pointer, an fd, a size. */
 static inline unsigned long igloo_syscall_arg_value(const unsigned long args[],
                                                     int index)
 {
@@ -330,6 +339,36 @@ static inline unsigned long igloo_syscall_arg_value(const unsigned long args[],
     }
 
     return get_unaligned((unsigned long *)arg_slot);
+}
+
+/* The whole of an argument. wide: a bit per argument, from wide_args. */
+static inline u64 igloo_syscall_arg_value64(const unsigned long args[],
+                                            int index, u8 wide)
+{
+#if BITS_PER_LONG == 32
+    if (wide & (1 << index)) {
+        unsigned long slot = args[index];
+
+        return slot && !IS_ERR_VALUE(slot) ? get_unaligned((u64 *)slot) : 0;
+    }
+#endif
+    return igloo_syscall_arg_value(args, index);
+}
+
+static inline void igloo_syscall_arg_set(const unsigned long args[],
+                                         int index, u8 wide, u64 value)
+{
+    unsigned long slot = args[index];
+
+    if (!slot || IS_ERR_VALUE(slot))
+        return;
+#if BITS_PER_LONG == 32
+    if (wide & (1 << index)) {
+        put_unaligned(value, (u64 *)slot);
+        return;
+    }
+#endif
+    put_unaligned((unsigned long)value, (unsigned long *)slot);
 }
 
 /* Unregister a syscall hook using its pointer */

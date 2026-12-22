@@ -66,6 +66,8 @@ struct syscall_name_cache_entry {
     u32 normalized_hash;
     u16 normalized_len;
     bool is_sendto;
+    bool wide_known;            /* wide_args is set */
+    u8 wide_args;               /* see struct syscall_name_info */
     struct hlist_node hlist;
 };
 
@@ -74,6 +76,8 @@ struct syscall_name_info {
     u32 normalized_hash;
     u16 normalized_len;
     bool is_sendto;
+    u8 wide_args;               /* 32-bit kernels: bit i set if argument i
+                                 * is 8 bytes (igloo_syscall_arg_value64()) */
 };
 
 #define SYSCALL_NAME_PTR_CACHE_BITS 8
@@ -83,7 +87,42 @@ static DEFINE_HASHTABLE(syscall_name_ptr_cache, SYSCALL_NAME_PTR_CACHE_BITS);
 static DEFINE_SPINLOCK(syscall_name_ptr_cache_lock);
 static atomic_t syscall_name_ptr_cache_count = ATOMIC_INIT(0);
 
-static inline struct syscall_name_info get_syscall_name_info(const char *syscall_name)
+/*
+ * Which arguments of a syscall are 8 bytes on a 32-bit kernel. The kernel does
+ * not say, but it passes the entry hook a setter that writes each argument at
+ * its own size: let it write zeros over scratch, and see how much it wrote.
+ */
+#if BITS_PER_LONG == 32
+static noinline u8 find_wide_args(igloo_syscall_setter_t setter, int argc)
+{
+    static const __le64 zeros[IGLOO_SYSCALL_MAXARGS];
+    unsigned long slots[IGLOO_SYSCALL_MAXARGS];
+    u64 scratch[IGLOO_SYSCALL_MAXARGS];
+    u8 wide = 0;
+    int i;
+
+    memset(scratch, 0xff, sizeof(scratch));
+    for (i = 0; i < IGLOO_SYSCALL_MAXARGS; i++)
+        slots[i] = (unsigned long)&scratch[i];
+    setter(slots, zeros);
+    for (i = 0; i < IGLOO_SYSCALL_MAXARGS && i < argc; i++) {
+        if (scratch[i] == 0)
+            wide |= 1 << i;
+    }
+    return wide;
+}
+#else
+static inline u8 find_wide_args(igloo_syscall_setter_t setter, int argc)
+{
+    return 0;
+}
+#endif
+
+/* setter: from the entry hook; NULL at return, which finds wide_args in the
+ * cache, where the entry of the same call left it. */
+static inline struct syscall_name_info get_syscall_name_info(const char *syscall_name,
+                                                             igloo_syscall_setter_t setter,
+                                                             int argc)
 {
     struct syscall_name_cache_entry *entry;
     struct syscall_name_cache_entry *existing;
@@ -92,6 +131,7 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
         .normalized_hash = 0,
         .normalized_len = 0,
         .is_sendto = false,
+        .wide_args = 0,
     };
     const char *normalized_name;
     unsigned long key;
@@ -109,6 +149,13 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
             info.normalized_hash = entry->normalized_hash;
             info.normalized_len = entry->normalized_len;
             info.is_sendto = entry->is_sendto;
+            if (BITS_PER_LONG == 32) {
+                if (setter && !smp_load_acquire(&entry->wide_known)) {
+                    entry->wide_args = find_wide_args(setter, argc);
+                    smp_store_release(&entry->wide_known, true);
+                }
+                info.wide_args = entry->wide_args;
+            }
             rcu_read_unlock();
             return info;
         }
@@ -120,6 +167,8 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
     info.normalized_hash = syscall_normalized_name_hash(normalized_name);
     info.normalized_len = normalized_name ? strlen(normalized_name) : 0;
     info.is_sendto = normalized_name && strcmp(normalized_name, "sendto") == 0;
+    if (setter)
+        info.wide_args = find_wide_args(setter, argc);
 
     if (atomic_read(&syscall_name_ptr_cache_count) >= SYSCALL_NAME_PTR_CACHE_MAX) {
         return info;
@@ -135,6 +184,8 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
     entry->normalized_hash = info.normalized_hash;
     entry->normalized_len = info.normalized_len;
     entry->is_sendto = info.is_sendto;
+    entry->wide_args = info.wide_args;
+    entry->wide_known = setter != NULL;
 
     spin_lock(&syscall_name_ptr_cache_lock);
     hash_for_each_possible(syscall_name_ptr_cache, existing, hlist, key) {
@@ -182,7 +233,8 @@ void print_syscall_info(const struct syscall_event *sc, const char *prefix) {
     printk(KERN_INFO "IGLOO: ------------------------\n");
 }
 
-static inline void fill_handler(struct syscall_event *args, int argc, const unsigned long args_ptrs[], const char* syscall_name) {
+static inline void fill_handler(struct syscall_event *args, int argc, const unsigned long args_ptrs[],
+                                u8 wide_args, const char* syscall_name) {
     struct pt_regs *regs;
     int i;
 
@@ -203,7 +255,7 @@ static inline void fill_handler(struct syscall_event *args, int argc, const unsi
     // Copy arguments safely - add proper NULL checks before dereferencing
     for (i = 0; i < IGLOO_SYSCALL_MAXARGS; i++){
         if (i < argc && args_ptrs && args_ptrs[i]) {
-            args->args[i] = igloo_syscall_arg_value(args_ptrs, i);
+            args->args[i] = igloo_syscall_arg_value64(args_ptrs, i, wide_args);
         } else {
             args->args[i] = 0; // Initialize unused args to 0
         }
@@ -250,34 +302,43 @@ static inline void do_hyp(bool is_enter, struct syscall_event* args) {
                 (unsigned long)args, 0);
 }
 
-/* Check if a value matches a filter that is assumed to be enabled. For the
- * string filters, ustr is the guest string copied before the RCU walk (NULL or
- * not copied: no match). Nothing here may fault or sleep: it runs under
- * rcu_read_lock(). */
-static inline bool value_matches_filter(long value, const struct value_filter *filter,
+/* A filter's number, as wide as what it is compared with: a plugin may give
+ * 0xffffff9c or -100 for the same 32-bit argument. */
+static inline s64 filter_num(s64 n, bool wide)
+{
+    return wide ? n : (long)n;
+}
+
+/* Check if a value matches a filter that is assumed to be enabled. wide: the
+ * value is a 64-bit one, on a 32-bit kernel too; otherwise it is a long. For
+ * the string filters, ustr is the guest string copied before the RCU walk
+ * (NULL or not copied: no match). Nothing here may fault or sleep: it runs
+ * under rcu_read_lock(). */
+static inline bool value_matches_filter(s64 value, bool wide, const struct value_filter *filter,
                                         const struct igloo_user_str *ustr)
 {
     switch (filter->type) {
         case SYSCALLS_HC_FILTER_EXACT:
-            return value == filter->value;
+            return value == filter_num(filter->value, wide);
 
         case SYSCALLS_HC_FILTER_GREATER:
-            return value > filter->value;
+            return value > filter_num(filter->value, wide);
 
         case SYSCALLS_HC_FILTER_GREATER_EQUAL:
-            return value >= filter->value;
+            return value >= filter_num(filter->value, wide);
 
         case SYSCALLS_HC_FILTER_LESS:
-            return value < filter->value;
+            return value < filter_num(filter->value, wide);
 
         case SYSCALLS_HC_FILTER_LESS_EQUAL:
-            return value <= filter->value;
+            return value <= filter_num(filter->value, wide);
 
         case SYSCALLS_HC_FILTER_NOT_EQUAL:
-            return value != filter->value;
+            return value != filter_num(filter->value, wide);
 
         case SYSCALLS_HC_FILTER_RANGE:
-            return value >= filter->min_value && value <= filter->max_value;
+            return value >= filter_num(filter->min_value, wide) &&
+                   value <= filter_num(filter->max_value, wide);
 
         case SYSCALLS_HC_FILTER_SUCCESS:
             return value >= 0;
@@ -286,10 +347,10 @@ static inline bool value_matches_filter(long value, const struct value_filter *f
             return value < 0;
 
         case SYSCALLS_HC_FILTER_BITMASK_SET:
-            return (value & filter->bitmask) == filter->bitmask;
+            return (value & filter_num(filter->bitmask, wide)) == filter_num(filter->bitmask, wide);
 
         case SYSCALLS_HC_FILTER_BITMASK_CLEAR:
-            return (value & filter->bitmask) == 0;
+            return (value & filter_num(filter->bitmask, wide)) == 0;
         case SYSCALLS_HC_FILTER_STR_EXACT:
             if (!value || !str_filter_valid(filter) || !ustr || !ustr->buf) return false;
             return check_str_exact(ustr, filter->pattern, filter->pattern_len);
@@ -321,13 +382,28 @@ static inline bool value_matches_filter(long value, const struct value_filter *f
     }
 }
 
+static inline bool arg_matches_filter(const struct value_filter *f, const unsigned long args[],
+                                      int i, u8 wide_args, const struct igloo_user_strs *ustrs)
+{
+    bool wide = BITS_PER_LONG == 32 && (wide_args & (1 << i));
+    u64 raw;
+
+    if (!f->enabled)
+        return true;
+    raw = igloo_syscall_arg_value64(args, i, wide_args);
+    return value_matches_filter(wide ? (s64)raw : (long)raw, wide, f,
+                                ustrs ? &ustrs->s[i] : NULL);
+}
+
 // Change hook_matches_syscall and hook_matches_syscall_return to take struct kernel_syscall_hook *
 static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
                          const char *syscall_name, u32 syscall_name_hash,
                          u16 syscall_name_len,
-                         int argc, const unsigned long args[],
+                         int argc, const unsigned long args[], u8 wide_args,
                          const struct igloo_user_strs *ustrs)
 {
+    int i;
+
     if (!hook->hook.enabled){
         return false;
     }
@@ -362,72 +438,9 @@ static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
     if (syscall_hook_scoped(&hook->hook) && !igloo_in_scope(current)) {
         return false;
     }
-    // Unrolled argument filter checks for IGLOO_SYSCALL_MAXARGS == 6
-    if (argc > 0) {
-        struct value_filter *f = &hook->hook.arg_filters[0];
-        if (f->enabled) {
-            long arg_val = (long)igloo_syscall_arg_value(args, 0);
-            if (f->type == SYSCALLS_HC_FILTER_EXACT) {
-                if (arg_val != f->value) return false;
-            } else {
-                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[0] : NULL)) return false;
-            }
-        }
-    }
-    if (argc > 1) {
-        struct value_filter *f = &hook->hook.arg_filters[1];
-        if (f->enabled) {
-            long arg_val = (long)igloo_syscall_arg_value(args, 1);
-            if (f->type == SYSCALLS_HC_FILTER_EXACT) {
-                if (arg_val != f->value) return false;
-            } else {
-                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[1] : NULL)) return false;
-            }
-        }
-    }
-    if (argc > 2) {
-        struct value_filter *f = &hook->hook.arg_filters[2];
-        if (f->enabled) {
-            long arg_val = (long)igloo_syscall_arg_value(args, 2);
-            if (f->type == SYSCALLS_HC_FILTER_EXACT) {
-                if (arg_val != f->value) return false;
-            } else {
-                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[2] : NULL)) return false;
-            }
-        }
-    }
-    if (argc > 3) {
-        struct value_filter *f = &hook->hook.arg_filters[3];
-        if (f->enabled) {
-            long arg_val = (long)igloo_syscall_arg_value(args, 3);
-            if (f->type == SYSCALLS_HC_FILTER_EXACT) {
-                if (arg_val != f->value) return false;
-            } else {
-                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[3] : NULL)) return false;
-            }
-        }
-    }
-    if (argc > 4) {
-        struct value_filter *f = &hook->hook.arg_filters[4];
-        if (f->enabled) {
-            long arg_val = (long)igloo_syscall_arg_value(args, 4);
-            if (f->type == SYSCALLS_HC_FILTER_EXACT) {
-                if (arg_val != f->value) return false;
-            } else {
-                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[4] : NULL)) return false;
-            }
-        }
-    }
-    if (argc > 5) {
-        struct value_filter *f = &hook->hook.arg_filters[5];
-        if (f->enabled) {
-            long arg_val = (long)igloo_syscall_arg_value(args, 5);
-            if (f->type == SYSCALLS_HC_FILTER_EXACT) {
-                if (arg_val != f->value) return false;
-            } else {
-                if (!value_matches_filter(arg_val, f, ustrs ? &ustrs->s[5] : NULL)) return false;
-            }
-        }
+    for (i = 0; i < IGLOO_SYSCALL_MAXARGS && i < argc; i++) {
+        if (!arg_matches_filter(&hook->hook.arg_filters[i], args, i, wide_args, ustrs))
+            return false;
     }
     return true;
 }
@@ -445,14 +458,12 @@ static inline bool retval_num_filter_rejects(const struct kernel_syscall_hook *h
 
     if (!f->enabled || str_filter_type(f->type))
         return false;
-    if (f->type == SYSCALLS_HC_FILTER_EXACT)
-        return retval != f->value;
-    return !value_matches_filter(retval, f, NULL);
+    return !value_matches_filter(retval, false, f, NULL);
 }
 
 static inline bool hook_matches_syscall_return(struct kernel_syscall_hook *hook, const char *syscall_name,
                                  u32 syscall_name_hash, u16 syscall_name_len, int argc,
-                                 const unsigned long args[], long retval,
+                                 const unsigned long args[], u8 wide_args, long retval,
                                  const struct igloo_user_strs *ustrs)
 {
     struct value_filter *f = &hook->hook.retval_filter;
@@ -461,13 +472,13 @@ static inline bool hook_matches_syscall_return(struct kernel_syscall_hook *hook,
      * the order does not change which hooks match. */
     if (retval_num_filter_rejects(hook, retval))
         return false;
-    if (!hook_matches_syscall(hook, syscall_name, syscall_name_hash, syscall_name_len, argc, args, ustrs)){
+    if (!hook_matches_syscall(hook, syscall_name, syscall_name_hash, syscall_name_len, argc, args, wide_args, ustrs)){
         return false;
     }
     if (!f->enabled || !str_filter_type(f->type)) {
         return true;
     }
-    return value_matches_filter(retval, f, ustrs ? &ustrs->s[IGLOO_USTR_RETVAL_SLOT] : NULL);
+    return value_matches_filter(retval, false, f, ustrs ? &ustrs->s[IGLOO_USTR_RETVAL_SLOT] : NULL);
 }
 
 // Unified syscall hook processing function
@@ -622,7 +633,6 @@ static long process_syscall_hooks(
     const struct syscall_name_info *cached_name_info,
     int argc,
     const unsigned long args[],
-    igloo_syscall_setter_t setter_func,
     long *skip_ret_val, // Only used for entry
     long orig_ret // Only used for return
 ) {
@@ -645,6 +655,7 @@ static long process_syscall_hooks(
     const char *normsc;
     u32 name_hash;
     u16 name_len;
+    u8 wide_args;
     int i;
 
     if (atomic_read(is_entry ? &global_syscall_enter_hook_count :
@@ -654,11 +665,12 @@ static long process_syscall_hooks(
     if (cached_name_info) {
         name_info = *cached_name_info;
     } else {
-        name_info = get_syscall_name_info(syscall_name);
+        name_info = get_syscall_name_info(syscall_name, NULL, argc);
     }
     normsc = name_info.normalized_name;
     name_hash = name_info.normalized_hash;
     name_len = name_info.normalized_len;
+    wide_args = name_info.wide_args;
     /* Copy any guest strings the string filters need now, while we may still
      * sleep; nothing under the rcu_read_lock() below touches user memory. */
     ustrs = prefetch_user_strings(is_entry, normsc, name_hash, name_len, argc, args, orig_ret);
@@ -667,12 +679,12 @@ static long process_syscall_hooks(
     if (!hlist_empty(&syscall_all_hooks)) {
         hlist_for_each_entry_rcu(hook, &syscall_all_hooks, name_hlist) {
              bool matches = is_entry ? 
-                (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, ustrs)) :
-                (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret, ustrs));
+                (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, wide_args, ustrs)) :
+                (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, wide_args, modified_ret, ustrs));
             if (matches) {
                 if (match_count < IGLOO_STACK_BATCH_SIZE) {
                      if (unlikely(!template_initialized)) {
-                        fill_handler(&template_event, argc, args, normsc);
+                        fill_handler(&template_event, argc, args, wide_args, normsc);
                         template_initialized = true;
                     }
                     capture_syscall_event(&batch[match_count], hook, &template_event, is_entry, modified_ret);
@@ -686,12 +698,12 @@ static long process_syscall_hooks(
     if (normsc) {
         hash_for_each_possible_rcu(syscall_name_table, hook, name_hlist, name_hash) {
             bool matches = is_entry ? 
-                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, ustrs)) :
-                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret, ustrs));
+                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, wide_args, ustrs)) :
+                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, wide_args, modified_ret, ustrs));
             if (matches) {
                 if (match_count < IGLOO_STACK_BATCH_SIZE) {
                      if (unlikely(!template_initialized)) {
-                        fill_handler(&template_event, argc, args, normsc);
+                        fill_handler(&template_event, argc, args, wide_args, normsc);
                         template_initialized = true;
                     }
                     capture_syscall_event(&batch[match_count], hook, &template_event, is_entry, modified_ret);
@@ -728,8 +740,8 @@ static long process_syscall_hooks(
             if (!hlist_empty(&syscall_all_hooks)) {
                 hlist_for_each_entry_rcu(hook, &syscall_all_hooks, name_hlist) {
                     bool matches = is_entry ? 
-                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, ustrs)) :
-                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret, ustrs));
+                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, wide_args, ustrs)) :
+                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, wide_args, modified_ret, ustrs));
                     
                     if (matches && match_count < capacity) {
                         capture_syscall_event(&batch[match_count], hook, &template_event, is_entry, modified_ret);
@@ -742,8 +754,8 @@ static long process_syscall_hooks(
             if (normsc) {
                 hash_for_each_possible_rcu(syscall_name_table, hook, name_hlist, name_hash) {
                     bool matches = is_entry ? 
-                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, ustrs)) :
-                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, modified_ret, ustrs));
+                        (hook->hook.on_enter && hook_matches_syscall(hook, normsc, name_hash, name_len, argc, args, wide_args, ustrs)) :
+                        (hook->hook.on_return && hook_matches_syscall_return(hook, normsc, name_hash, name_len, argc, args, wide_args, modified_ret, ustrs));
                     
                     if (matches && match_count < capacity) {
                         capture_syscall_event(&batch[match_count], hook, &template_event, is_entry, modified_ret);
@@ -817,17 +829,12 @@ static long process_syscall_hooks(
         }
         do_hyp(is_entry, &batch[i]);
         if (is_entry) {
-            // Handle argument modifications
-            bool was_modified = false;
+            // Handle argument modifications: write back only what this hook
+            // changed, each argument at its own size.
             int j;
             for (j = 0; j < IGLOO_SYSCALL_MAXARGS && j < argc; j++) {
-                if (batch[i].args[j] != template_event.args[j]) {
-                    was_modified = true;
-                    break;
-                }
-            }
-            if (was_modified && setter_func && args) {
-                setter_func(args, (const __le64 *)&batch[i].args[0]);
+                if (batch[i].args[j] != template_event.args[j])
+                    igloo_syscall_arg_set(args, j, wide_args, batch[i].args[j]);
             }
             // Handle syscall skipping
             if (batch[i].skip_syscall) {
@@ -877,17 +884,21 @@ static bool syscall_entry_handler(const char *syscall_name, long *skip_ret_val, 
     }
     if (atomic_read(&global_syscall_enter_hook_count) == 0 &&
             !portalcall_fastpath_is_enabled()) {
+        /* The return hooks need this call's argument sizes. */
+        if (BITS_PER_LONG == 32 && setter_func &&
+                atomic_read(&global_syscall_return_hook_count) != 0)
+            get_syscall_name_info(syscall_name, setter_func, argc);
         return 0;
     }
     for (i = 0; i < IGLOO_SYSCALL_MAXARGS && i < argc; i++) {
         safe_args[i] = args[i];
     }
-    name_info = get_syscall_name_info(syscall_name);
+    name_info = get_syscall_name_info(syscall_name, setter_func, argc);
     if (portalcall_fastpath_should_skip(name_info.is_sendto, argc, safe_args)) {
         *skip_ret_val = 0;
         return 1;
     }
-    return process_syscall_hooks(true, syscall_name, &name_info, argc, safe_args, setter_func, skip_ret_val, 0);
+    return process_syscall_hooks(true, syscall_name, &name_info, argc, safe_args, skip_ret_val, 0);
 }
 
 // Return handler for system calls
@@ -902,7 +913,7 @@ static long syscall_ret_handler(const char *syscall_name, long orig_ret, int arg
     if (atomic_read(&global_syscall_return_hook_count) == 0) {
         return orig_ret;
     }
-    return process_syscall_hooks(false, syscall_name, NULL, argc, args, NULL, NULL, orig_ret);
+    return process_syscall_hooks(false, syscall_name, NULL, argc, args, NULL, orig_ret);
 }
 
 int syscalls_hc_init(void) {

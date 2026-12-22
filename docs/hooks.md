@@ -65,6 +65,13 @@ An `on_all` hook sees every process unless `scope_filter_explicit` is set too:
 the host sends its firmware-only default in `scope_filter_enabled`, and
 `scope_filter_explicit` says that the caller asked for it.
 
+### Arguments
+
+`syscall_event.args` holds each argument at its full size: on a 32-bit guest a
+64-bit argument (`loff_t`, `u64`) is one 64-bit value, and the numbers in a
+`value_filter` are compared with all of it. The host changes an argument by
+writing to `args` on entry; only the arguments it changed are written back.
+
 ### Portalcall fast path
 
 For very hot paths, a **portalcall fast path** avoids full Portal round trips.
