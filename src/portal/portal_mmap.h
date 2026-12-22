@@ -31,7 +31,23 @@ static inline pgprot_t igloo_mmap_phys_pgprot(pgprot_t prot)
 #define IGLOO_SHM_STAGE_MIN (1024 * 1024)
 #define IGLOO_SHM_STAGE_MAX (16 * 1024 * 1024)
 
-int igloo_shm_seed(struct file *file, struct file *shm_file, size_t size);
-void igloo_shm_flush(struct file *file, struct file *shm_file);
+/* Shmem backing of a pseudofile's mmap(); the owner's shm_lock protects it. */
+struct igloo_shm {
+    struct file *file;  /* NULL until the first mmap() */
+    loff_t len;         /* filled from the model, and written back, up to here */
+    bool eof;           /* the model's data ended before len */
+};
+
+/*
+ * @mmap_size below is the device's size as the host sent it, 0 if the host does
+ * not know it (or is too old to say). Without a size nothing is checked, and
+ * mappings behave as they did before the field existed.
+ */
+int igloo_mmap_check(struct vm_area_struct *vma, uint64_t mmap_size);
+int igloo_mmap_phys(struct vm_area_struct *vma, uint64_t phys_addr, uint64_t mmap_size);
+int igloo_shm_prepare(struct file *file, struct vm_area_struct *vma, const char *name,
+                      uint64_t mmap_size, struct igloo_shm *shm);
+int igloo_shm_mmap(struct vm_area_struct *vma, struct file *shm_file, uint64_t mmap_size);
+void igloo_shm_flush(struct file *file, struct igloo_shm *shm);
 
 #endif

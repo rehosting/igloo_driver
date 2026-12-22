@@ -51,6 +51,7 @@ struct portal_devfs_create_req {
     // poll()/epoll(timeout=-1) main loop advance at a fixed cadence (models a
     // hardware heartbeat, e.g. a watchdog device). 0 = disabled.
     int poll_interval_ms;
+    uint64_t mmap_size; // see portal_mmap.h; `size` is the disk size, or what turns mmap on
 };
 
 // Internal: Track created devices
@@ -72,8 +73,9 @@ struct portal_devfs_entry {
     
     // MMAP / Release support
     struct mutex shm_lock;
-    struct file *shm_file;
+    struct igloo_shm shm;
     uint64_t mmap_phys_addr;
+    uint64_t mmap_size;
     int (*python_release)(struct inode *, struct file *);
 
     // poll() blocking support (issue #77): a poll()/select() reader parks on
@@ -156,11 +158,11 @@ static char *portal_devnode(struct device *dev, umode_t *mode)
 
 static void igloo_devfs_flush_shm_to_hypervisor(struct file *file, struct portal_devfs_entry *pe)
 {
-    if (!pe || !pe->shm_file) return;
+    if (!pe || !pe->shm.file) return;
     if (!file->f_op || !file->f_op->write) return; // Python didn't provide a write hook
 
     mutex_lock(&pe->shm_lock);
-    igloo_shm_flush(file, pe->shm_file);
+    igloo_shm_flush(file, &pe->shm);
     mutex_unlock(&pe->shm_lock);
 }
 
@@ -172,7 +174,7 @@ static int igloo_devfs_proxy_release(struct inode *inode, struct file *file)
     pe = container_of(inode->i_cdev, struct portal_devfs_entry, cdev);
 
     // 1. Flush any mmap writebacks to Python
-    if (pe && pe->shm_file) {
+    if (pe && pe->shm.file) {
         igloo_devfs_flush_shm_to_hypervisor(file, pe);
     }
 
@@ -189,7 +191,6 @@ static int igloo_devfs_proxy_mmap(struct file *file, struct vm_area_struct *vma)
     struct inode *inode = file_inode(file);
     struct portal_devfs_entry *pe;
     struct file *shm_file;
-    size_t size = vma->vm_end - vma->vm_start;
     int ret;
 
     if (!inode || !inode->i_cdev) return -ENODEV;
@@ -204,51 +205,21 @@ static int igloo_devfs_proxy_mmap(struct file *file, struct vm_area_struct *vma)
 
     if (pe->mmap_phys_addr) {
         // NATIVE QEMU MMAP: Directly map the physical address assigned by Penguin
-        vma->vm_page_prot = igloo_mmap_phys_pgprot(vma->vm_page_prot);
-        return remap_pfn_range(vma, vma->vm_start, pe->mmap_phys_addr >> PAGE_SHIFT,
-                               size, vma->vm_page_prot);
+        return igloo_mmap_phys(vma, pe->mmap_phys_addr, pe->mmap_size);
     }
+
+    ret = igloo_mmap_check(vma, pe->mmap_size);
+    if (ret)
+        return ret;
 
     mutex_lock(&pe->shm_lock);
-    
-    if (!pe->shm_file) {
-        // LAZY INITIALIZATION: Create the backing file on first use
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
-        shm_file = shmem_kernel_file_setup(pe->name, size, vma->vm_flags | VM_NORESERVE);
-#else
-        shm_file = shmem_file_setup(pe->name, size, vma->vm_flags | VM_NORESERVE);
-#endif
-        
-        if (!IS_ERR(shm_file)) {
-            ret = igloo_shm_seed(file, shm_file, size);
-            if (ret) {
-                // Not cached, so the next mmap() starts over
-                mutex_unlock(&pe->shm_lock);
-                fput(shm_file);
-                return ret;
-            }
-            pe->shm_file = shm_file;
-        }
-    }
-    
-    shm_file = pe->shm_file;
+    ret = igloo_shm_prepare(file, vma, pe->name, pe->mmap_size, &pe->shm);
+    shm_file = pe->shm.file;
     mutex_unlock(&pe->shm_lock);
+    if (ret)
+        return ret;
 
-    if (IS_ERR_OR_NULL(shm_file))
-        return PTR_ERR(shm_file) ? PTR_ERR(shm_file) : -ENOMEM;
-
-    // Swap the VMA backing file
-    if (vma->vm_file) {
-        fput(vma->vm_file);
-    }
-    vma->vm_file = get_file(shm_file);
-
-    if (shm_file->f_op && shm_file->f_op->mmap)
-        ret = shm_file->f_op->mmap(shm_file, vma);
-    else
-        ret = -ENODEV;
-
-    return ret;
+    return igloo_shm_mmap(vma, shm_file, pe->mmap_size);
 }
 
 /*
@@ -708,6 +679,7 @@ void handle_op_devfs_create_device(portal_region *mem_region)
     mutex_init(&pe->shm_lock);
     pe->name = kstrdup(req->name, GFP_KERNEL);
     pe->mmap_phys_addr = req->mmap_phys_addr;
+    pe->mmap_size = req->mmap_size;
     pe->python_release = req->ops.release;
     // issue #77: keep the Python-modeled poll/write so the proxies can forward to
     // them, and a wait queue for poll() blocking + wake-on-write.
