@@ -415,18 +415,66 @@ static char *get_dir_path_by_id(int id)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 13, 0)
     typedef blk_status_t igloo_blk_status_t;
     #define IGLOO_BLK_SUCCESS BLK_STS_OK
+    #define IGLOO_BLK_IOERR BLK_STS_IOERR
+    #define IGLOO_BLK_NOTSUPP BLK_STS_NOTSUPP
 #else
     typedef int igloo_blk_status_t;
     #define IGLOO_BLK_SUCCESS 0 /* BLK_MQ_RQ_QUEUE_OK / standard 0 success */
+    #define IGLOO_BLK_IOERR (-EIO)
+    #define IGLOO_BLK_NOTSUPP (-EOPNOTSUPP)
 #endif
+
+/*
+ * Copy a request's data to or from the model, one segment (at most a page) per
+ * call. A negative result or a short count stops the copy with an I/O error;
+ * *@done is the number of bytes that were transferred before it.
+ *
+ * A device without a write op discards writes, and one without a read op reads
+ * as zeros: there is no model to report an error.
+ */
+static igloo_blk_status_t igloo_blk_transfer(struct portal_devfs_entry *pe, struct request *req,
+                                             unsigned int *done)
+{
+    bool is_write = rq_data_dir(req) == WRITE;
+    loff_t start = (loff_t)blk_rq_pos(req) << 9;
+    struct req_iterator iter;
+    struct bio_vec bvec;
+
+    *done = 0;
+    rq_for_each_segment(bvec, req, iter) {
+        char *kaddr = kmap_atomic(bvec.bv_page) + bvec.bv_offset;
+        // Not every model advances the offset, so don't carry it over
+        loff_t pos = start + *done;
+        ssize_t ret = bvec.bv_len;
+
+        if (is_write) {
+            // Call the Python write directly: fops.write now points at the char-only
+            // proxy (issue #77), which dereferences `file` to find its device. The
+            // block path has no struct file, so bypass the proxy here.
+            if (pe->python_write)
+                ret = pe->python_write(NULL, (const char __user *)kaddr, bvec.bv_len, &pos);
+        } else {
+            if (pe->fops.read)
+                ret = pe->fops.read(NULL, (char __user *)kaddr, bvec.bv_len, &pos);
+            else
+                memset(kaddr, 0, bvec.bv_len);
+        }
+
+        kunmap_atomic(kaddr);
+
+        if (ret < 0 || (size_t)ret < bvec.bv_len)
+            return IGLOO_BLK_IOERR;
+        *done += bvec.bv_len;
+    }
+    return IGLOO_BLK_SUCCESS;
+}
 
 static igloo_blk_status_t igloo_queue_rq(struct blk_mq_hw_ctx *hctx, const struct blk_mq_queue_data *bd)
 {
     struct request *req = bd->rq;
     struct portal_devfs_entry *pe;
-    struct req_iterator iter;
-    struct bio_vec bvec;
-    loff_t pos;
+    igloo_blk_status_t status;
+    unsigned int done = 0;
 
     // API Break: rq_disk removed in 5.11
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
@@ -435,28 +483,29 @@ static igloo_blk_status_t igloo_queue_rq(struct blk_mq_hw_ctx *hctx, const struc
     pe = req->rq_disk->private_data;
 #endif
 
-    pos = (loff_t)blk_rq_pos(req) << 9; 
-
     blk_mq_start_request(req);
 
-    rq_for_each_segment(bvec, req, iter) {
-        char *kaddr = kmap_atomic(bvec.bv_page) + bvec.bv_offset;
-        
-        if (rq_data_dir(req) == WRITE) {
-            // Call the Python write directly: fops.write now points at the char-only
-            // proxy (issue #77), which dereferences `file` to find its device. The
-            // block path has no struct file, so bypass the proxy here.
-            if (pe->python_write)
-                pe->python_write(NULL, (const char __user *)kaddr, bvec.bv_len, &pos);
-        } else {
-            if (pe->fops.read)
-                pe->fops.read(NULL, (char __user *)kaddr, bvec.bv_len, &pos);
-        }
-        
-        kunmap_atomic(kaddr);
+    switch (req_op(req)) {
+    case REQ_OP_READ:
+    case REQ_OP_WRITE:
+        status = igloo_blk_transfer(pe, req, &done);
+        break;
+    case REQ_OP_FLUSH:
+        // Nothing is cached here: a completed write has reached the model
+        status = IGLOO_BLK_SUCCESS;
+        break;
+    default:
+        // Discard and the like are not advertised, and carry no data to copy
+        status = IGLOO_BLK_NOTSUPP;
+        break;
     }
 
-    blk_mq_end_request(req, IGLOO_BLK_SUCCESS);
+    // Requests can be merged from several bios: complete what was transferred,
+    // so only the failed segment and what follows it get the error
+    if (status != IGLOO_BLK_SUCCESS && done)
+        blk_update_request(req, IGLOO_BLK_SUCCESS, done);
+
+    blk_mq_end_request(req, status);
     return IGLOO_BLK_SUCCESS;
 }
 
