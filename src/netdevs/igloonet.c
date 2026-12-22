@@ -161,9 +161,8 @@ static void igloonet_setup(struct net_device *dev)
 
 	/* Destructor assignment intentionally removed from here to prevent Use-After-Free */
 
-	dev->flags |= IFF_NOARP;
-	dev->flags &= ~IFF_MULTICAST;
-	
+	/* Keep ether_setup()'s flags (BROADCAST | MULTICAST, ARP on): these
+	 * devices stand in for real Ethernet ports, and firmware checks. */
 	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
 #ifdef IFF_NO_QUEUE
 	dev->priv_flags |= IFF_NO_QUEUE;
