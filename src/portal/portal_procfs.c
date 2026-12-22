@@ -47,7 +47,6 @@ static DEFINE_SPINLOCK(procfs_pid_template_lock);
 static struct proc_dir_entry *pid_template_parent;
 
 struct procfs_lookup_ctx {
-    struct inode *dir;
     struct dentry *dentry;
 };
 
@@ -654,28 +653,40 @@ static struct portal_procfs_entry *find_pid_template(const char *parent, const c
     return entry;
 }
 
-static struct dentry *instantiate_pid_template(struct inode *dir, struct dentry *dentry)
+/* The template that models the name @dentry looks up in a /proc/<pid>
+ * directory, or NULL. Doesn't sleep. */
+static struct portal_procfs_entry *pid_template_for_dentry(struct dentry *dentry)
 {
-    struct portal_procfs_entry *pe;
-    struct inode *inode;
+    struct portal_procfs_entry *pe = NULL;
     const char *parent_name;
     char self_pid[16];
 
-    if (resolve_proc_symbols() < 0)
-        return ERR_PTR(-ENOENT);
-
     if (!dentry->d_parent)
-        return ERR_PTR(-ENOENT);
+        return NULL;
 
     parent_name = dentry->d_parent->d_name.name;
     snprintf(self_pid, sizeof(self_pid), "%d", current->tgid);
 
-    pe = NULL;
     if (!strcmp(parent_name, self_pid))
         pe = find_pid_template("self", dentry->d_name.name, dentry->d_name.len);
     if (!pe)
         pe = find_pid_template(parent_name, dentry->d_name.name, dentry->d_name.len);
     if (!pe || !pe->entry)
+        return NULL;
+    return pe;
+}
+
+/* May sleep: proc_get_inode() allocates the inode with GFP_KERNEL. */
+static struct dentry *instantiate_pid_template(struct inode *dir, struct dentry *dentry)
+{
+    struct portal_procfs_entry *pe;
+    struct inode *inode;
+
+    if (resolve_proc_symbols() < 0)
+        return ERR_PTR(-ENOENT);
+
+    pe = pid_template_for_dentry(dentry);
+    if (!pe)
         return ERR_PTR(-ENOENT);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,13,0)
@@ -692,12 +703,70 @@ static struct dentry *instantiate_pid_template(struct inode *dir, struct dentry 
     return NULL;
 }
 
+/*
+ * Modelled entries in /proc/<pid> are added by our own ->lookup, which calls
+ * proc_tgid_base_lookup() and fills in a name it doesn't know. It runs where
+ * the VFS calls it, so it may sleep.
+ *
+ * Creating the inode from a kretprobe's return handler instead, where the
+ * allocation can schedule, leaves this CPU's current_kprobe set while other
+ * tasks run: they miss their own probe hits, which on powerpc64 can loop a
+ * task in the kretprobe trampoline forever (igloo_driver#130).
+ *
+ * The kernel gives each /proc/<pid> inode its (const) operations when it
+ * creates it, so a kretprobe on proc_tgid_base_lookup() gives the inode ours
+ * the first time something is looked up in it. That lookup has already
+ * started without them: if it misses a name we model, the return handler
+ * answers -ESTALE, and the VFS repeats the path walk (with LOOKUP_REVAL),
+ * this time through pid_dir_lookup(). Neither handler sleeps.
+ *
+ * pid_dir_lookup() calls the probed function too, so it sees that -ESTALE for
+ * its own misses and treats it as a miss. The return handler can't tell the two
+ * callers apart by looking at i_op: another CPU may swap i_op after this caller
+ * read the old ->lookup but before it is called.
+ */
+static struct inode_operations pid_dir_iops;
+static struct dentry *(*pid_dir_orig_lookup)(struct inode *, struct dentry *, unsigned int);
+static bool pid_dir_iops_ready;
+static DEFINE_RAW_SPINLOCK(pid_dir_iops_lock);
+
+static struct dentry *pid_dir_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
+{
+    struct dentry *ret = pid_dir_orig_lookup(dir, dentry, flags);
+
+    /* -ESTALE is proc_tgid_base_lookup_ret()'s, for a name we model. */
+    if (ret != ERR_PTR(-ENOENT) && ret != ERR_PTR(-ESTALE))
+        return ret;
+    return instantiate_pid_template(dir, dentry);
+}
+
 static int proc_tgid_base_lookup_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
     struct procfs_lookup_ctx *ctx = (struct procfs_lookup_ctx *)ri->data;
+    struct inode *dir = (struct inode *)regs_get_argument(regs, 0);
+    const struct inode_operations *ops;
+    unsigned long flags;
 
-    ctx->dir = (struct inode *)regs_get_argument(regs, 0);
     ctx->dentry = (struct dentry *)regs_get_argument(regs, 1);
+    if (!dir || !ctx->dentry)
+        return 1;
+
+    ops = READ_ONCE(dir->i_op);
+    /* The return handler is still needed: see above. */
+    if (ops == &pid_dir_iops)
+        return 0;
+
+    if (!smp_load_acquire(&pid_dir_iops_ready)) {
+        raw_spin_lock_irqsave(&pid_dir_iops_lock, flags);
+        if (!pid_dir_iops_ready) {
+            pid_dir_iops = *ops;
+            pid_dir_orig_lookup = ops->lookup;
+            pid_dir_iops.lookup = pid_dir_lookup;
+            smp_store_release(&pid_dir_iops_ready, true);
+        }
+        raw_spin_unlock_irqrestore(&pid_dir_iops_lock, flags);
+    }
+    smp_store_release(&dir->i_op, &pid_dir_iops);
     return 0;
 }
 
@@ -705,18 +774,9 @@ static int proc_tgid_base_lookup_ret(struct kretprobe_instance *ri, struct pt_re
 {
     struct procfs_lookup_ctx *ctx = (struct procfs_lookup_ctx *)ri->data;
     struct dentry *ret = (struct dentry *)igloo_regs_get_return_value(regs);
-    struct dentry *replacement;
 
-    if (!IS_ERR(ret) || PTR_ERR(ret) != -ENOENT)
-        return 0;
-
-    if (!ctx->dir || !ctx->dentry)
-        return 0;
-
-    replacement = instantiate_pid_template(ctx->dir, ctx->dentry);
-    if (replacement == NULL || IS_ERR(replacement))
-        igloo_regs_set_return_value(regs, (unsigned long)replacement);
-
+    if (ret == ERR_PTR(-ENOENT) && pid_template_for_dentry(ctx->dentry))
+        igloo_regs_set_return_value(regs, (unsigned long)ERR_PTR(-ESTALE));
     return 0;
 }
 
