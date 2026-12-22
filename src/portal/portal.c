@@ -453,8 +453,9 @@ void check_portal_interrupt(void){
  * atomic: the caller is a kprobe, kretprobe, ftrace or fprobe handler and may
  * not sleep. Everyone else (syscall hooks, uprobes, module init) may.
  *
- * may_resched: the caller is known to be able to sleep, so the loop may call
- * cond_resched() between the host's ops. A call runs one hypercall per op and
+ * may_resched: the caller is known to be able to sleep, so the call may run the
+ * host's queued work first, and the loop may call cond_resched() between the
+ * host's ops. A call runs one hypercall per op and
  * the host can send hundreds (a portal window installing a batch of /dev
  * nodes). Under TCG the guest's clock keeps running while the host works, so
  * without a quiescent state between ops a long call on a kernel without
@@ -482,11 +483,13 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
     igloo_pr_debug("IGLOO: igloo_portal entry num=%lu arg1=%lx arg2=%lx\n", num, arg1, arg2);
 
     /*
-     * Atomic calls leave the queued work for the next sleepable call (every
-     * syscall hook entry and return checks), instead of running it from a
-     * probe handler.
+     * Only a call known to be able to sleep runs the host's queued work,
+     * which registers probes, takes mutexes and creates files. Atomic calls,
+     * and trampolines on a kernel that can't tell whether their caller holds
+     * a spinlock (igloo_portal_fault()), leave it for the next one: every
+     * syscall hook entry and return checks.
      */
-    if (num != IGLOO_HYPER_PORTAL_INTERRUPT && !atomic){
+    if (num != IGLOO_HYPER_PORTAL_INTERRUPT && may_resched){
         check_portal_interrupt();
     }
 
@@ -524,7 +527,15 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
                 page = __get_free_page(GFP_ATOMIC | __GFP_NOWARN);
         }
     } else {
-        page = __get_free_page(GFP_KERNEL | __GFP_NOWARN);
+        /*
+         * Not known to be able to sleep (igloo_portal_fault()): GFP_KERNEL
+         * can schedule even when memory is plentiful, so only fall back to it
+         * when the call would otherwise be dropped.
+         */
+        if (!may_resched)
+            page = __get_free_page(GFP_ATOMIC | __GFP_NOWARN);
+        if (!page)
+            page = __get_free_page(GFP_KERNEL | __GFP_NOWARN);
     }
     region = (portal_region *)page;
 
@@ -640,8 +651,8 @@ int igloo_portal_atomic(unsigned long num, unsigned long arg1, unsigned long arg
  * Its caller (a direct trampoline) picks @atomic with
  * igloo_portal_context_atomic(), which can't see a spinlock or
  * preempt_disable() section on a kernel without CONFIG_PREEMPT_COUNT. A
- * cond_resched() in such a section would sleep holding the lock, so only
- * reschedule between ops when that check is exact.
+ * cond_resched() in such a section would sleep holding the lock, and so would
+ * the host's queued work, so only do either when that check is exact.
  */
 int igloo_portal_fault(unsigned long num, unsigned long arg1, unsigned long arg2,
                        bool atomic, bool *user_write_fault)
