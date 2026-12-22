@@ -15,6 +15,7 @@
 #include <linux/vmalloc.h>     // Required for vzalloc()
 #include <linux/err.h>
 #include <linux/kprobes.h>
+#include <linux/magic.h>       // PROC_SUPER_MAGIC
 
 #include "../args.h"
 #include "portal_procfs.h"
@@ -252,6 +253,44 @@ static void igloo_flush_shm_to_hypervisor(struct file *file, struct portal_procf
 unlock:
     mutex_unlock(&pe->shm_lock);
 }
+
+/*
+ * Is @file a procfs file Penguin models (created by procfs_create_file)?
+ *
+ * The inode's private data is our portal_procfs_entry only for our own files;
+ * for anyone else's it is their pointer (or NULL, for /proc/<pid>/ files). So
+ * the pointer is only compared with the entries we created, never followed.
+ * Entries are not freed, so a match can't be a reused address.
+ *
+ * 5.17+ only: there pde_data() just reads inode->i_private. The older
+ * PDE_DATA() dereferences the proc_dir_entry, which /proc/<pid>/ inodes do not
+ * have.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0)
+bool portal_procfs_is_modelled(struct file *file)
+{
+    struct inode *inode = file_inode(file);
+    struct portal_procfs_entry *pe;
+    void *data;
+    bool found = false;
+
+    if (inode->i_sb->s_magic != PROC_SUPER_MAGIC)
+        return false;
+    data = pde_data(inode);
+    if (!data)
+        return false;
+
+    spin_lock(&procfs_entry_lock);
+    list_for_each_entry(pe, &procfs_entry_list, list) {
+        if (pe == data) {
+            found = true;
+            break;
+        }
+    }
+    spin_unlock(&procfs_entry_lock);
+    return found;
+}
+#endif
 
 static int igloo_proxy_release(struct inode *inode, struct file *file)
 {

@@ -86,24 +86,16 @@
  * user-address bounce buffer in the calling task, which touches guest state and
  * is a separate decision.
  *
- * Host-MODELLED pseudofiles are in the refused class too, for a reason that
- * lives on the host rather than here, and one worth stating precisely because
- * the obvious reading of it is wrong. What the model supplies does not become
- * the file's f_op -- PROCFS picks that. On 5.6+ (fs/proc/inode.c) the inode gets
- * proc_iter_file_ops (.read_iter, no .read) iff proc_ops->proc_read_iter is
- * non-NULL, and proc_reg_file_ops (.read, no .read_iter) otherwise; only the
- * first passes the guard above. So a modelled pseudofile is host-readable iff
- * its model defines read_iter, and defining read as well costs nothing, since
- * the selection never looks at proc_read. It must keep read for 4.10, where
- * every regular procfs file gets proc_reg_file_ops whatever the module supplied
- * and proc_reg_read forwards only ->read -- read_iter alone is -EIO there, to
- * the guest as much as to us. A model needs BOTH.
- *
- * That needs no change here: igloo_proc_ops already carries read_iter and
- * igloo_convert_ops_to_{proc_ops,fops} already install it. Nothing in this file
- * special-cases these, and nothing can -- it is decided at registration time.
- * The rule is a truth table with citations in penguin's
- * tests/unit/test_pseudofile_host_readability.py.
+ * procfs files that Penguin MODELS get proc_reg_file_ops too: procfs picks the
+ * f_op, and gives proc_iter_file_ops only to a file whose proc_ops has
+ * proc_read_iter, which no read model defines. Here the unknown is gone,
+ * though. We know what proc_reg_read forwards to: the model's own ->read. That
+ * takes a kernel buffer (its writes come back through the portal, which
+ * recognises kernel addresses; the mmap proxy in portal_procfs.c already relies
+ * on it). So for these files, and only these, f_op->read is called directly.
+ * Going through proc_reg_read keeps procfs's guard against the entry being
+ * removed mid-read. portal_procfs_is_modelled() decides by looking the file up
+ * in the list of entries we created, not by guessing from its f_op.
  *
  * WHAT THE LOCK DOES AND DOES NOT COVER
  * -------------------------------------
@@ -276,10 +268,11 @@ out:
 /*
  * One read of at most @want bytes at *@pos, advancing *@pos on success.
  *
- * Prefers kernel_read(), and falls back to calling seq_read_iter() directly for
- * the ->read == seq_read files kernel_read() refuses (see the header comment).
- * The fallback is gated on 5.10+, where seq_read_iter exists and where the
- * refusal it works around was introduced.
+ * Prefers kernel_read(), with two exceptions for files it refuses (see the
+ * header comment): ->read == seq_read files go to seq_read_iter(), and procfs
+ * files Penguin models go to their own ->read. The first is gated on 5.10+,
+ * where seq_read_iter exists and where the refusal was introduced; the second
+ * on 5.17+, where pde_data() is safe on any procfs inode.
  */
 static ssize_t vfs_read_chunk(struct file *f, char *buf, size_t want, loff_t *pos)
 {
@@ -302,6 +295,10 @@ static ssize_t vfs_read_chunk(struct file *f, char *buf, size_t want, loff_t *po
             *pos = kio.ki_pos;
         return n;
     }
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0)
+    if (!f->f_op->read_iter && f->f_op->read && portal_procfs_is_modelled(f))
+        return f->f_op->read(f, (char __force __user *)buf, want, pos);
 #endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
     return kernel_read(f, buf, want, pos);

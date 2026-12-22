@@ -79,6 +79,9 @@ static inline void portal_task_mm_unlock(struct task_struct *task, bool locked)
 /* Looks up what the OSI ops need that isn't exported (portal_osi.c). */
 void portal_osi_init(void);
 
+/* Is this open file a procfs file Penguin models? (portal_procfs.c, 5.17+) */
+bool portal_procfs_is_modelled(struct file *file);
+
 // Generate handler prototypes
 #define X(lower, upper) void handle_op_##lower(portal_region *mem_region);
 PORTAL_OP_LIST
