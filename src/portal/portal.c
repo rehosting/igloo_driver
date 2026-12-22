@@ -64,9 +64,10 @@ static struct notifier_block portal_netdev_nb = {
  *      an interrupt that hits another probe, ...);
  *   2. GFP_ATOMIC, if this CPU's slots are all in use.
  *
- * Calls that may sleep allocate with GFP_KERNEL. If no page can be had, the
- * call is dropped: no hypercall is made, so the host never sees the event.
- * portal_dropped counts these and a ratelimited warning names each call;
+ * Calls that may sleep allocate with GFP_KERNEL. A trampoline call on a kernel
+ * that can't tell whether it may sleep tries GFP_ATOMIC first. If no page can
+ * be had, the call is dropped: no hypercall is made, so the host never sees the
+ * event. portal_dropped counts these and a ratelimited warning names each call;
  * nothing else records them.
  */
 #define PORTAL_SLOTS 4
@@ -423,8 +424,14 @@ static void portal_check_slept(unsigned long num, int op, unsigned long before)
 /*
  * Run the host's queued work (probe and hook registrations, trampoline
  * generation). Those ops call register_kprobe() and friends, which sleep, so
- * this must only be called where sleeping is allowed: __igloo_portal() calls it
- * only for calls that may sleep.
+ * this must only be called where sleeping is allowed. They also take locks
+ * (rtnl, the mmap lock, kernfs and probe mutexes), so the caller must not hold
+ * any: a task that holds rtnl and opens a window that registers a network
+ * device waits for itself. That is why a trampoline never calls this, not even
+ * one whose caller is known to be able to sleep: it can't tell what its caller
+ * holds. The syscall hooks call it at entry and return, and igloo_portal()
+ * before each call. Not every igloo_portal() caller is lock-free yet: on 4.10
+ * the kernel holds the uprobe's register_rwsem around a uprobe handler.
  */
 void check_portal_interrupt(void){
     unsigned long events, bit;
@@ -453,9 +460,8 @@ void check_portal_interrupt(void){
  * atomic: the caller is a kprobe, kretprobe, ftrace or fprobe handler and may
  * not sleep. Everyone else (syscall hooks, uprobes, module init) may.
  *
- * may_resched: the caller is known to be able to sleep, so the call may run the
- * host's queued work first, and the loop may call cond_resched() between the
- * host's ops. A call runs one hypercall per op and
+ * may_resched: the caller is known to be able to sleep, so the loop may call
+ * cond_resched() between the host's ops. A call runs one hypercall per op and
  * the host can send hundreds (a portal window installing a batch of /dev
  * nodes). Under TCG the guest's clock keeps running while the host works, so
  * without a quiescent state between ops a long call on a kernel without
@@ -481,17 +487,6 @@ static int __igloo_portal(unsigned long num, unsigned long arg1,
     bool write_failed = false;
     int op;
     igloo_pr_debug("IGLOO: igloo_portal entry num=%lu arg1=%lx arg2=%lx\n", num, arg1, arg2);
-
-    /*
-     * Only a call known to be able to sleep runs the host's queued work,
-     * which registers probes, takes mutexes and creates files. Atomic calls,
-     * and trampolines on a kernel that can't tell whether their caller holds
-     * a spinlock (igloo_portal_fault()), leave it for the next one: every
-     * syscall hook entry and return checks.
-     */
-    if (num != IGLOO_HYPER_PORTAL_INTERRUPT && may_resched){
-        check_portal_interrupt();
-    }
 
     /* The host must have every earlier log record before it handles this
      * call (a no-op unless the guest drains the log ring itself). */
@@ -635,9 +630,15 @@ bool igloo_portal_context_atomic(void)
     return atomic_read(&raw_cpu_ptr(&portal_slots)->depth) != 0;
 }
 
-/* Syscall hooks, uprobe handlers and module init: always task context. */
+/*
+ * Syscall hooks, uprobe handlers and module init: always task context. The only
+ * portal call that runs the host's queued work first; see
+ * check_portal_interrupt() for why the others leave it for the next syscall.
+ */
 int igloo_portal(unsigned long num, unsigned long arg1, unsigned long arg2)
 {
+    if (num != IGLOO_HYPER_PORTAL_INTERRUPT)
+        check_portal_interrupt();
     return __igloo_portal(num, arg1, arg2, false, true, NULL);
 }
 
@@ -651,8 +652,8 @@ int igloo_portal_atomic(unsigned long num, unsigned long arg1, unsigned long arg
  * Its caller (a direct trampoline) picks @atomic with
  * igloo_portal_context_atomic(), which can't see a spinlock or
  * preempt_disable() section on a kernel without CONFIG_PREEMPT_COUNT. A
- * cond_resched() in such a section would sleep holding the lock, and so would
- * the host's queued work, so only do either when that check is exact.
+ * cond_resched() in such a section would sleep holding the lock, so only
+ * reschedule between ops when that check is exact.
  */
 int igloo_portal_fault(unsigned long num, unsigned long arg1, unsigned long arg2,
                        bool atomic, bool *user_write_fault)
