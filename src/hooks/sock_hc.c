@@ -101,7 +101,7 @@ void igloo_sock_bind(struct socket *sock, struct sockaddr_storage *address){
 			}
 			hrv = igloo_hypercall2(IGLOO_IPV4_SETUP, (unsigned long)current->comm,  (unsigned long)addr_in->sin_addr.s_addr);
 		}
-		snprintf(buffer, sizeof(buffer), "%hu:%ld", port, (long)current->pid);
+		snprintf(buffer, sizeof(buffer), "%hu:%d:%d", port, current->pid, current->tgid);
 		igloo_hypercall2(IGLOO_IPV4_BIND, (unsigned long)&buffer, (unsigned long)is_stream);
 	
 	} else if (address->ss_family == AF_INET6) {
@@ -123,7 +123,7 @@ void igloo_sock_bind(struct socket *sock, struct sockaddr_storage *address){
 			}
 			hrv = igloo_hypercall2(IGLOO_IPV6_SETUP, (unsigned long)current->comm, (unsigned long)&addr_in6->sin6_addr);
 		}
-		snprintf(buffer, sizeof(buffer), "%hu:%ld", port, (long)current->pid);
+		snprintf(buffer, sizeof(buffer), "%hu:%d:%d", port, current->pid, current->tgid);
 		igloo_hypercall2(IGLOO_IPV6_BIND, (unsigned long)&buffer, (unsigned long)is_stream);
 	}
 out:
