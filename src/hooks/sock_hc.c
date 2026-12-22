@@ -8,6 +8,7 @@
 #include <linux/unistd.h>
 #include <linux/socket.h>
 #include <linux/ipv6.h>
+#include <net/ipv6.h>
 #include <net/inet_sock.h>
 #include <net/tcp_states.h>
 #include "igloo.h"
@@ -28,19 +29,60 @@ DEFINE_MUTEX(bind_mutex);
 DEFINE_MUTEX(release_mutex);
 
 
+/*
+ * The kernel calls igloo_sock_bind() after ->bind() whether or not it worked,
+ * and does not pass the result. Read the result off the socket instead: a
+ * successful bind leaves the requested address and port on it, and a failed one
+ * leaves them clear, or as an earlier bind of the same socket set them.
+ */
+static bool bind_took_effect(const struct socket *sock,
+			     const struct sockaddr_storage *address)
+{
+	const struct sock *sk = sock->sk;
+	__be16 port;
+
+	/* Only then is sk an inet socket. IPv4 and IPv6 sockets both refuse an
+	 * address of the other family. */
+	if (!sk || sk->sk_family != address->ss_family)
+		return false;
+
+	if (address->ss_family == AF_INET) {
+		const struct sockaddr_in *in = (const struct sockaddr_in *)address;
+
+		if (inet_sk(sk)->inet_rcv_saddr != in->sin_addr.s_addr)
+			return false;
+		port = in->sin_port;
+	} else if (address->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)address;
+
+		if (!ipv6_addr_equal(&sk->sk_v6_rcv_saddr, &in6->sin6_addr))
+			return false;
+		port = in6->sin6_port;
+	} else {
+		return false;
+	}
+
+	/* A raw socket's inet_num is its protocol; bind() ignores the port. */
+	if (sk->sk_type == SOCK_RAW)
+		return true;
+	/* Port 0 asks the kernel to pick one. */
+	return port ? inet_sk(sk)->inet_num == ntohs(port) : inet_sk(sk)->inet_num != 0;
+}
+
 /**
- * Called from __sys_bind_socket in net/socket.c
+ * Called from __sys_bind_socket (6.13) and sys_bind (4.10) in net/socket.c
  */
 void igloo_sock_bind(struct socket *sock, struct sockaddr_storage *address){
-	// Bind successfully occured. Hypercall to tell us
-	// the bind details.
-	// First hypercall to tell us process name.
+	// First hypercall to tell us process name, second the bind details.
 	char buffer[32];
 	int hrv = 1;
 	int i;
 	// netbinds always reports, for every process (including Penguin
 	// infrastructure such as vpnguin/console/gdbserver) -- bind visibility is
 	// not scoped to the firmware subtree.
+	if (!bind_took_effect(sock, address))
+		return;
+
 	mutex_lock(&bind_mutex);
 
 	if (address->ss_family == AF_INET) {
