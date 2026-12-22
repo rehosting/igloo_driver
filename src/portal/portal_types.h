@@ -2,6 +2,7 @@
 #define __PORTAL_TYPES_H__
 #include "portal_op_list.h"
 #include "portal_abi.h"
+#include "portal_mmap.h"
 
 #include <linux/types.h>
 
@@ -269,6 +270,7 @@ struct portal_procfs_create_req {
     int parent_id;
     umode_t mode;
     uint8_t replace;
+    uint64_t mmap_size; // see portal_mmap.h; `size` is only what stat() reports
 };
 
 struct portal_procfs_entry {
@@ -277,9 +279,10 @@ struct portal_procfs_entry {
     struct proc_dir_entry *entry;
     char *name;
     struct proc_dir_entry *parent;
-    struct file *shm_file;
+    struct igloo_shm shm;
     struct mutex shm_lock;
     uint64_t mmap_phys_addr;
+    uint64_t mmap_size;
     void *python_release;
 };
 

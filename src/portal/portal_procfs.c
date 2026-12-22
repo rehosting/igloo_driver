@@ -124,28 +124,28 @@ static void igloo_shm_stage_free(void *buffer)
 }
 
 /*
- * Seed a new shmem backing file from the pseudofile's modeled read, one staging
- * buffer at a time. A read that returns less than asked is the end of the data,
- * and so is an error at offset 0 (a model with no read returns -EINVAL); the
- * rest of the sparse file reads as zeros.
+ * Fill [@off, @end) of a shmem backing file from the pseudofile's modeled read,
+ * one staging buffer at a time. A read that returns less than asked is the end
+ * of the data (*@eof), and so is an error at offset 0 (a model with no read
+ * returns -EINVAL); the rest of the sparse file reads as zeros.
  *
  * Anything else that stops the copy is returned as an error, and the caller
  * must drop the file: it is cached for the life of the device, so a partly
  * seeded one would be served to every later mapping, and its zeros written back
  * over the host's data. That includes a read error after data was read.
  */
-int igloo_shm_seed(struct file *file, struct file *shm_file, size_t size)
+static int igloo_shm_seed(struct file *file, struct file *shm_file, loff_t off, loff_t end,
+                          bool *eof)
 {
-    size_t stage_sz = size;
-    size_t off = 0;
+    size_t stage_sz = min_t(u64, end - off, SIZE_MAX);
     void *buffer = igloo_shm_stage_alloc(&stage_sz);
     int err = 0;
 
     if (!buffer)
         return -ENOMEM;
 
-    while (off < size) {
-        size_t chunk = min_t(size_t, size - off, stage_sz);
+    while (off < end) {
+        size_t chunk = min_t(loff_t, end - off, stage_sz);
         loff_t pos = off;
         ssize_t bytes, written;
 
@@ -156,13 +156,15 @@ int igloo_shm_seed(struct file *file, struct file *shm_file, size_t size)
 
         bytes = igloo_fetch_mmap_page(file, buffer, off, chunk);
         if (bytes < 0 && off) {
-            pr_warn_ratelimited("igloo: mmap of %pD2 failed: modeled read at offset %zu returned %zd\n",
+            pr_warn_ratelimited("igloo: mmap of %pD2 failed: modeled read at offset %lld returned %zd\n",
                                 file, off, bytes);
             err = bytes >= -MAX_ERRNO ? bytes : -EIO;
             break;
         }
-        if (bytes <= 0)
+        if (bytes <= 0) {
+            *eof = true;
             break;
+        }
         // A model may claim more than it was asked for; the buffer is @chunk long
         bytes = min_t(ssize_t, bytes, chunk);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
@@ -184,8 +186,10 @@ int igloo_shm_seed(struct file *file, struct file *shm_file, size_t size)
                 err = fatal_signal_pending(current) ? -EINTR : -ENOMEM;
             break;
         }
-        if ((size_t)bytes < chunk)
+        if ((size_t)bytes < chunk) {
+            *eof = true;
             break;
+        }
         off += chunk;
         cond_resched();
     }
@@ -229,9 +233,11 @@ static loff_t igloo_shm_next_data(struct file *shm_file, loff_t off, loff_t size
  * allocates the page when the kernel reads a hole in a shmem file, and this
  * file is never freed.
  */
-void igloo_shm_flush(struct file *file, struct file *shm_file)
+void igloo_shm_flush(struct file *file, struct igloo_shm *shm)
 {
-    loff_t size = i_size_read(file_inode(shm_file));
+    struct file *shm_file = shm->file;
+    // Not i_size: past len nothing was read from the model, so don't write zeros there
+    loff_t size = shm->len;
     loff_t off = igloo_shm_next_data(shm_file, 0, size);
     size_t stage_sz = size;
     ssize_t ret = 0;
@@ -299,6 +305,127 @@ out:
                             file, off, size, ret);
 }
 
+/* -EINVAL if @vma reaches past the last page of a device of @mmap_size bytes. */
+int igloo_mmap_check(struct vm_area_struct *vma, uint64_t mmap_size)
+{
+    // In pages, so nothing overflows: a 32-bit vm_pgoff reaches past 4 GB
+    uint64_t limit = (mmap_size >> PAGE_SHIFT) + !!(mmap_size & (PAGE_SIZE - 1));
+
+    if (!mmap_size)
+        return 0;
+    if (vma->vm_pgoff > limit || vma_pages(vma) > limit - vma->vm_pgoff) {
+        pr_info_ratelimited("igloo: mmap of %pD2 refused: pages %lu+%lu are past its size, %llu bytes\n",
+                            vma->vm_file, vma->vm_pgoff, vma_pages(vma), mmap_size);
+        return -EINVAL;
+    }
+    return 0;
+}
+
+/* Map a device's guest physical region, assigned by the host, at vma->vm_pgoff. */
+int igloo_mmap_phys(struct vm_area_struct *vma, uint64_t phys_addr, uint64_t mmap_size)
+{
+    size_t size = vma->vm_end - vma->vm_start;
+    int ret = igloo_mmap_check(vma, mmap_size);
+
+    if (ret)
+        return ret;
+
+    if (mmap_size) {
+        uint64_t start = phys_addr + ((uint64_t)vma->vm_pgoff << PAGE_SHIFT);
+        uint64_t last = start + size - 1;
+
+        // Without 64-bit physical addresses the page tables would drop the high bits
+        if (start < phys_addr || last < start || (phys_addr_t)last != last)
+            return -EINVAL;
+        phys_addr = start;
+    }
+    // Without a size the offset stays ignored: past the first pages there may
+    // be another device
+
+    vma->vm_page_prot = igloo_mmap_phys_pgprot(vma->vm_page_prot);
+    return remap_pfn_range(vma, vma->vm_start, phys_addr >> PAGE_SHIFT, size,
+                           vma->vm_page_prot);
+}
+
+/*
+ * Make the shmem backing ready for @vma: create it on the first mmap(), and
+ * read what @vma can reach and earlier mappings could not from the model.
+ *
+ * With a known device size the file covers the whole device, so a later mapping
+ * can be longer than the first. Only the part up to the furthest mapping is
+ * read: the device may be much larger than the guest's memory. Without a size,
+ * the first mapping's length is all there is. The caller holds shm_lock.
+ */
+int igloo_shm_prepare(struct file *file, struct vm_area_struct *vma, const char *name,
+                      uint64_t mmap_size, struct igloo_shm *shm)
+{
+    loff_t size = vma->vm_end - vma->vm_start;
+    loff_t end = size;
+    struct file *shm_file = shm->file;
+    int ret;
+
+    if (shm_file && !mmap_size)
+        return 0;
+
+    if (mmap_size) {
+        const uint64_t page_mask = ~(uint64_t)(PAGE_SIZE - 1);
+        uint64_t max = MAX_LFS_FILESIZE & page_mask;
+        uint64_t end_page = (uint64_t)vma->vm_pgoff + vma_pages(vma);
+
+        size = mmap_size < max ? (mmap_size + PAGE_SIZE - 1) & page_mask : max;
+        end = end_page < (size >> PAGE_SHIFT) ? end_page << PAGE_SHIFT : size;
+    }
+
+    if (!shm_file) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+        shm_file = shmem_kernel_file_setup(name, size, vma->vm_flags | VM_NORESERVE);
+#else
+        shm_file = shmem_file_setup(name, size, vma->vm_flags | VM_NORESERVE);
+#endif
+        if (IS_ERR(shm_file))
+            return PTR_ERR(shm_file);
+    }
+
+    if (end > shm->len && !shm->eof) {
+        bool eof = false;
+
+        ret = igloo_shm_seed(file, shm_file, shm->len, end, &eof);
+        if (ret) {
+            // len is unchanged, and a new file is not kept: the next mmap() starts over
+            if (!shm->file)
+                fput(shm_file);
+            return ret;
+        }
+        shm->eof = eof;
+    }
+
+    shm->file = shm_file;
+    shm->len = max(shm->len, end);
+    return 0;
+}
+
+/* Point @vma at the shmem backing file and let shmem handle the rest. */
+int igloo_shm_mmap(struct vm_area_struct *vma, struct file *shm_file, uint64_t mmap_size)
+{
+    if (vma->vm_file)
+        fput(vma->vm_file);
+    // The mapping holds its own reference; the entry keeps the file cached
+    vma->vm_file = get_file(shm_file);
+
+    if (mmap_size) {
+        // mremap() could reach pages that were not read from the model yet
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+        vm_flags_set(vma, VM_DONTEXPAND);
+#else
+        vma->vm_flags |= VM_DONTEXPAND;
+#endif
+    }
+
+    if (shm_file->f_op && shm_file->f_op->mmap)
+        return shm_file->f_op->mmap(shm_file, vma);
+    return -ENODEV;
+}
+
 int igloo_proxy_mmap(struct file *file, struct vm_area_struct *vma)
 {
     // Retrieve our tracking structure from the proc inode using the correct API for the kernel version
@@ -308,7 +435,6 @@ int igloo_proxy_mmap(struct file *file, struct vm_area_struct *vma)
     struct portal_procfs_entry *pe = PDE_DATA(file_inode(file));
 #endif
     struct file *shm_file;
-    size_t size = vma->vm_end - vma->vm_start;
     int ret;
 
     if (!pe) {
@@ -318,58 +444,21 @@ int igloo_proxy_mmap(struct file *file, struct vm_area_struct *vma)
 
     if (pe->mmap_phys_addr) {
         // NATIVE QEMU MMAP: Directly map the physical address assigned by Penguin
-        vma->vm_page_prot = igloo_mmap_phys_pgprot(vma->vm_page_prot);
-        return remap_pfn_range(vma, vma->vm_start, pe->mmap_phys_addr >> PAGE_SHIFT,
-                               size, vma->vm_page_prot);
+        return igloo_mmap_phys(vma, pe->mmap_phys_addr, pe->mmap_size);
     }
 
-    // Lock to ensure only the first mmap call triggers the hypervisor fetch
+    ret = igloo_mmap_check(vma, pe->mmap_size);
+    if (ret)
+        return ret;
+
     mutex_lock(&pe->shm_lock);
-    
-    if (!pe->shm_file) {
-        // LAZY INITIALIZATION: Create the backing file on first use
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
-        shm_file = shmem_kernel_file_setup(pe->name, size, vma->vm_flags | VM_NORESERVE);
-#else
-        shm_file = shmem_file_setup(pe->name, size, vma->vm_flags | VM_NORESERVE);
-#endif
-        
-        if (!IS_ERR(shm_file)) {
-            ret = igloo_shm_seed(file, shm_file, size);
-            if (ret) {
-                // Not cached, so the next mmap() starts over
-                mutex_unlock(&pe->shm_lock);
-                fput(shm_file);
-                return ret;
-            }
-            // Cache it for the next process!
-            pe->shm_file = shm_file;
-        }
-    }
-    
-    // Grab the cached file
-    shm_file = pe->shm_file;
+    ret = igloo_shm_prepare(file, vma, pe->name, pe->mmap_size, &pe->shm);
+    shm_file = pe->shm.file;
     mutex_unlock(&pe->shm_lock);
+    if (ret)
+        return ret;
 
-    if (IS_ERR_OR_NULL(shm_file))
-        return PTR_ERR(shm_file) ? PTR_ERR(shm_file) : -ENOMEM;
-
-    // Swap the VMA backing file to our shared RAM file
-    if (vma->vm_file) {
-        fput(vma->vm_file);
-    }
-    
-    // get_file() increments the refcount so the cached shm_file isn't 
-    // destroyed when this specific process closes its VMA
-    vma->vm_file = get_file(shm_file);
-
-    // Let the kernel's shmem subsystem handle the rest natively
-    if (shm_file->f_op && shm_file->f_op->mmap)
-        ret = shm_file->f_op->mmap(shm_file, vma);
-    else
-        ret = -ENODEV;
-
-    return ret;
+    return igloo_shm_mmap(vma, shm_file, pe->mmap_size);
 }
 
 // Add this forward declaration before any use of find_proc_dir_by_id
@@ -391,11 +480,11 @@ static struct proc_dir_entry *find_proc_dir_by_id(int id)
 
 static void igloo_flush_shm_to_hypervisor(struct file *file, struct portal_procfs_entry *pe)
 {
-    if (!pe || !pe->shm_file) return;
+    if (!pe || !pe->shm.file) return;
     if (!file->f_op || !file->f_op->write) return; // Python didn't provide a write hook
 
     mutex_lock(&pe->shm_lock);
-    igloo_shm_flush(file, pe->shm_file);
+    igloo_shm_flush(file, &pe->shm);
     mutex_unlock(&pe->shm_lock);
 }
 
@@ -446,7 +535,7 @@ static int igloo_proxy_release(struct inode *inode, struct file *file)
 #endif
 
     // 1. Flush any mmap writebacks to Python
-    if (pe && pe->shm_file) {
+    if (pe && pe->shm.file) {
         igloo_flush_shm_to_hypervisor(file, pe);
     }
 
@@ -1129,6 +1218,7 @@ void handle_op_procfs_create_file(portal_region *mem_region)
     mutex_init(&pe->shm_lock); // Now this is safe
     pe->name = kstrdup(entry_name, GFP_KERNEL);
     pe->mmap_phys_addr = req->mmap_phys_addr;
+    pe->mmap_size = req->mmap_size;
     pe->python_release = req->fops.release;
 
     // Evaluate if we should fall back to the default mmap proxy

@@ -14,11 +14,13 @@ struct portal_anonfs_create_req {
     int hf_id;
     uint64_t mmap_phys_addr;
     struct igloo_dev_ops ops;
+    uint64_t mmap_size; // see portal_mmap.h
 };
 
 struct portal_anonfs_entry {
     int hf_id;
     uint64_t mmap_phys_addr;
+    uint64_t mmap_size;
     struct file_operations fops;
     int (*python_release)(struct inode *, struct file *);
 };
@@ -60,13 +62,9 @@ static int igloo_anonfs_proxy_release(struct inode *inode, struct file *file) {
 
 static int igloo_anonfs_proxy_mmap(struct file *file, struct vm_area_struct *vma) {
     struct portal_anonfs_entry *pe = file->private_data;
-    size_t size = vma->vm_end - vma->vm_start;
 
-    if (pe && pe->mmap_phys_addr) {
-        vma->vm_page_prot = igloo_mmap_phys_pgprot(vma->vm_page_prot);
-        return remap_pfn_range(vma, vma->vm_start, pe->mmap_phys_addr >> PAGE_SHIFT,
-                               size, vma->vm_page_prot);
-    }
+    if (pe && pe->mmap_phys_addr)
+        return igloo_mmap_phys(vma, pe->mmap_phys_addr, pe->mmap_size);
     return -ENODEV;
 }
 
@@ -84,6 +82,7 @@ void handle_op_anonfs_create_file(portal_region *mem_region) {
     req->name[31] = '\0';
     pe->hf_id = req->hf_id;
     pe->mmap_phys_addr = req->mmap_phys_addr;
+    pe->mmap_size = req->mmap_size;
     pe->python_release = req->ops.release;
 
     // Use the shared converter to wire up Python trampolines
