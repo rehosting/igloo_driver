@@ -188,7 +188,7 @@ struct syscall_hook {
      * firmware-under-analysis process subtree (tasks outside the initial UTS
      * namespace), skipping Penguin's own infrastructure. Logging (read-only)
      * hooks set this; intervention hooks leave it clear so they still apply
-     * everywhere. */
+     * everywhere. An on_all hook also needs scope_filter_explicit. */
     bool scope_filter_enabled;
 
     /* Argument filtering with complex comparisons */
@@ -210,6 +210,12 @@ struct syscall_hook {
     bool exec_event; /* with read_only: entry snapshot instead of the live
                       * callback (a hook that may intervene stays live) */
     u64 subscription_id; /* nonzero host generation, never a guest address */
+
+    /* The caller asked for the scope in scope_filter_enabled; it is not the
+     * host's default. An on_all hook ignores the scope without this: the
+     * host's default is firmware only, and on_all hooks see every process
+     * unless told otherwise. 0 from a host that predates the field. */
+    bool scope_filter_explicit;
 };
 
 #define SYSCALL_COMM_LEN 16                /* TASK_COMM_LEN */
@@ -289,6 +295,8 @@ struct kernel_syscall_hook {
     struct hlist_node hlist;      /* For tracking in main hash table */
     struct hlist_node name_hlist; /* For tracking in name-based hash table */
     bool in_use;                  /* Whether this slot is used */
+    bool match_all;               /* on_all with nothing to check per call but
+                                   * enabled and the return-value filter */
     struct rcu_head rcu;          /* For RCU freeing */
     char normalized_name[SYSCALL_NAME_MAX_LEN]; /* Cached normalized syscall name */
     u32 normalized_name_hash;     /* Cached full hash of normalized_name */
@@ -393,6 +401,27 @@ static inline bool syscall_hook_has_str_filter(const struct syscall_hook *h)
             return true;
     }
     return str_filter_valid(&h->retval_filter);
+}
+
+/* The hook's scope applies: see scope_filter_explicit. */
+static inline bool syscall_hook_scoped(const struct syscall_hook *h)
+{
+    return h->scope_filter_enabled && (!h->on_all || h->scope_filter_explicit);
+}
+
+/* For kernel_syscall_hook.match_all */
+static inline bool syscall_hook_matches_all(const struct syscall_hook *h)
+{
+    int i;
+
+    if (!h->on_all || h->pid_filter_enabled || h->comm_filter_enabled ||
+        syscall_hook_scoped(h))
+        return false;
+    for (i = 0; i < IGLOO_SYSCALL_MAXARGS; i++) {
+        if (h->arg_filters[i].enabled)
+            return false;
+    }
+    return true;
 }
 
 /*

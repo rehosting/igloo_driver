@@ -29,6 +29,10 @@ boundary:
 - **By argument value** — each argument can carry a `struct value_filter`.
 - **By return value** — the return value has its own filter.
 
+`on_all` hooks honour the same filters. An argument filter is skipped for a
+syscall that has no such argument, on any hook, so an `on_all` hook that filters
+on an argument also sees the syscalls that don't have it.
+
 The `value_filter` comparison types cover far more than equality:
 
 | Category | Types |
@@ -57,6 +61,9 @@ host can set `skip_syscall` to suppress the real syscall — this is how Penguin
 scoping](architecture.md#analysis-scoping): logging (read-only) hooks set it so
 they only fire for the firmware-under-analysis subtree, skipping Penguin's own
 infrastructure; intervention hooks leave it clear so they apply everywhere.
+An `on_all` hook sees every process unless `scope_filter_explicit` is set too:
+the host sends its firmware-only default in `scope_filter_enabled`, and
+`scope_filter_explicit` says that the caller asked for it.
 
 ### Portalcall fast path
 

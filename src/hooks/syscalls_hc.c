@@ -331,10 +331,12 @@ static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
     if (!hook->hook.enabled){
         return false;
     }
-    if (hook->hook.on_all){
+    if (hook->match_all) {
         return true;
     }
-    if (syscall_name && hook->hook.name[0] != '\0') {
+    if (hook->hook.on_all) {
+        /* any name; the filters below still apply */
+    } else if (syscall_name && hook->hook.name[0] != '\0') {
         if (hook->normalized_name_hash != syscall_name_hash) {
             return false;
         }
@@ -357,7 +359,7 @@ static inline bool hook_matches_syscall(struct kernel_syscall_hook *hook,
             return false;
         }
     }
-    if (hook->hook.scope_filter_enabled && !igloo_in_scope(current)) {
+    if (syscall_hook_scoped(&hook->hook) && !igloo_in_scope(current)) {
         return false;
     }
     // Unrolled argument filter checks for IGLOO_SYSCALL_MAXARGS == 6

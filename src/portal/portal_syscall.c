@@ -42,6 +42,7 @@ void handle_op_register_syscall_hook(portal_region *mem_region)
     // Copy the hook configuration
     memcpy(&kernel_hook->hook, hook, sizeof(struct syscall_hook));
     kernel_hook->in_use = true;
+    kernel_hook->match_all = syscall_hook_matches_all(&kernel_hook->hook);
     // Cache the normalized syscall name for fast matching
     if (kernel_hook->hook.name[0] != '\0') {
         strncpy(kernel_hook->normalized_name,
