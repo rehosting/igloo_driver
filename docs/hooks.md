@@ -72,6 +72,13 @@ number (0 = any), pid, or process name. The resulting `struct signal_event`
 carries the signal number, target task and registers, PC, `comm`, and pid — and
 a `drop` flag the host can set to **suppress delivery** of the signal.
 
+Two probes feed these hooks: a kretprobe on `dequeue_signal()`, and, on kernels
+from 5.0, a kprobe on `get_signal()` for the signals a thread's own fault raises
+(a bad access, an illegal instruction), which those kernels take without calling
+`dequeue_signal()`. Each signal is reported once. Dropping a fault signal
+returns to the instruction that faulted, which faults again, unless the host
+also changes the registers (for example to step over the instruction).
+
 ## uname, open and sockets
 
 `src/hooks/` also contains several targeted interception points used during
