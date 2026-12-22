@@ -128,21 +128,22 @@ static const struct net_device_ops igloonet_netdev_ops = {
 	.ndo_change_carrier	= igloonet_change_carrier,
 };
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,13,0)
-static const struct ethtool_ops igloonet_ethtool_ops = {
-	.get_ts_info		= ethtool_op_get_ts_info,
-};
-#else
 static void igloonet_get_drvinfo(struct net_device *dev,
 			      struct ethtool_drvinfo *info)
 {
 	snprintf(info->driver, sizeof(info->driver), "igloonet");
 	snprintf(info->version, sizeof(info->version), "1.0");
 }
+
 static const struct ethtool_ops igloonet_ethtool_ops = {
-	.get_drvinfo            = igloonet_get_drvinfo,
-};
+	.get_drvinfo		= igloonet_get_drvinfo,
+	/* ETHTOOL_GLINK: without this it fails, and link monitors read that as
+	 * "port down". Follows the carrier, so ndo_change_carrier still works. */
+	.get_link		= ethtool_op_get_link,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,13,0)
+	.get_ts_info		= ethtool_op_get_ts_info,
 #endif
+};
 
 static void igloonet_setup(struct net_device *dev)
 {
