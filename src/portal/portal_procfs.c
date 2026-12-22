@@ -685,6 +685,11 @@ static struct dentry *instantiate_pid_template(struct inode *dir, struct dentry 
     if (resolve_proc_symbols() < 0)
         return ERR_PTR(-ENOENT);
 
+    /* 4.10 can fill in the dentry and still return -ENOENT, when the process
+     * is reaped during the lookup. */
+    if (d_inode(dentry))
+        return ERR_PTR(-ENOENT);
+
     pe = pid_template_for_dentry(dentry);
     if (!pe)
         return ERR_PTR(-ENOENT);
