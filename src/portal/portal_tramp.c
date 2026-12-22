@@ -53,8 +53,8 @@ portal_tramp_hit(unsigned long token, const unsigned long *regargs,
     /*
      * The caller's context may not sleep: a timer or network callback, a
      * spinlock holder, or a kffi call the host made from a probe handler's
-     * portal call. Those take the atomic path (a reserved region page, no
-     * queued host work).
+     * portal call. Those take the atomic path (a reserved region page). No
+     * trampoline runs the host's queued work: see check_portal_interrupt().
      */
     igloo_portal_fault(IGLOO_HYP_TRAMP_HIT, id, (unsigned long)&regs,
                        igloo_portal_context_atomic(), &fault);
