@@ -23,6 +23,22 @@ the file from guest userland produces host-controlled behavior. The
 `*_create_or_lookup_dir` variants create intermediate directories idempotently,
 so a deep path can be materialized one component at a time.
 
+### `/dev` paths that already exist
+
+`device_create()` succeeds even when devtmpfs can't make the node because the
+name is taken, so `devfs_create_device` looks at the node itself
+(`portal_devtmpfs.c`):
+
+- With `replace_node` set, a char or block device node at that path, whoever
+  made it, is replaced by the model's. Only the path changes: the other device
+  keeps its number and its other nodes, and files already open stay on it.
+- Without `replace_node`, or if the path is a directory, link or regular file,
+  the op fails with `EEXIST` and nothing changes.
+- A block device model never replaces a node.
+
+A node the kernel tries to make later for the same path does not displace the
+model's. A guest that deletes the node and makes its own does.
+
 ## MTD devices
 
 MTD (Memory Technology Device) nodes model raw flash. `mtd_create` brings up a
