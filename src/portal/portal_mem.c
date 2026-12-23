@@ -113,20 +113,26 @@ static bool igloo_kernel_addr_exists(unsigned long addr)
 #endif
 }
 
-static bool igloo_kernel_range_exists(unsigned long addr, size_t size)
-{
-    unsigned long last = addr + size - 1;
-
-    /* At most a page: no gap fits between the two ends. */
-    return !size || (last >= addr && igloo_kernel_addr_exists(addr) &&
-                     igloo_kernel_addr_exists(last));
-}
 #else
-static bool igloo_kernel_range_exists(unsigned long addr, size_t size)
+static bool igloo_kernel_addr_exists(unsigned long addr)
 {
     return true;
 }
 #endif
+
+static bool igloo_kernel_range_exists(unsigned long addr, size_t size)
+{
+    unsigned long last = addr + size - 1;
+
+    /*
+     * Nothing is ever mapped in the last page (error pointers), and the 4.10
+     * x86_64 copy faults outside its fixup when a write fails on the last byte.
+     * At most a page is copied: no gap fits between the two ends.
+     */
+    return !size || (last >= addr && !IS_ERR_VALUE(last) &&
+                     igloo_kernel_addr_exists(addr) &&
+                     igloo_kernel_addr_exists(last));
+}
 
 static long igloo_kernel_read_nofault(void *dst, const void *src, size_t size)
 {
