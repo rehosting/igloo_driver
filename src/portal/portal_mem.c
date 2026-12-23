@@ -84,8 +84,11 @@ static bool igloo_kernel_addr_exists(unsigned long addr)
             return false;
         /* In every cache mode: which one the kernel's own mapping has depends
          * on the CPU (it is the uncached one on QEMU's). The board decodes
-         * all of the first 512 MB, where its devices are. */
-        return phys < (512UL << 20) || pfn_valid(PFN_DOWN(phys));
+         * all of the first 512 MB, where its devices are. The kernel uses the
+         * rest of the RAM at 2 GB and up; below that pfn_valid() (flat memory
+         * map) is also true where nothing decodes, with less than 2 GB. */
+        return phys < (512UL << 20) ||
+               (phys >= (2UL << 30) && pfn_valid(PFN_DOWN(phys)));
     }
     if (addr < CKSEG0)              /* vmalloc; the last 2 GB are not there */
         return addr - XKSEG < (1UL << cpu_vmbits) - (1UL << 31);
