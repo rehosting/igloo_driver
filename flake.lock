@@ -47,16 +47,16 @@
         "nixpkgs-qemu": "nixpkgs-qemu"
       },
       "locked": {
-        "lastModified": 1797458569,
-        "narHash": "sha256-UOLtqLFfxmT8SJLgDyhiLEdSsBX2pxbSKJCSYtMjpBI=",
+        "lastModified": 1798039063,
+        "narHash": "sha256-QiaMUziXktaK6ThZcp1vFiPCQwwtNHNEX1SBP74vVCs=",
         "owner": "rehosting",
         "repo": "linux_builder",
-        "rev": "374781072b480a644ae0402d904dc996f602a6ca",
+        "rev": "a1c3cda5da601886b93d310872a0b506362fe860",
         "type": "github"
       },
       "original": {
         "owner": "rehosting",
-        "ref": "v4.0.5",
+        "ref": "v4.0.7",
         "repo": "linux_builder",
         "type": "github"
       }
