@@ -82,7 +82,10 @@ static bool igloo_kernel_addr_exists(unsigned long addr)
 
         if (phys >> 36)
             return false;
-        return addr >> 59 != PAGE_OFFSET >> 59 || pfn_valid(PFN_DOWN(phys));
+        /* In every cache mode: which one the kernel's own mapping has depends
+         * on the CPU (it is the uncached one on QEMU's). The board decodes
+         * all of the first 512 MB, where its devices are. */
+        return phys < (512UL << 20) || pfn_valid(PFN_DOWN(phys));
     }
     if (addr < CKSEG0)              /* vmalloc; the last 2 GB are not there */
         return addr - XKSEG < (1UL << cpu_vmbits) - (1UL << 31);
@@ -91,9 +94,16 @@ static bool igloo_kernel_addr_exists(unsigned long addr)
         return pfn_valid(PFN_DOWN(CPHYSADDR(addr)));
     return true;
 #else
-    if (addr >> 60 == CACHE_BASE >> 60)
+    if (addr >> 60 == CACHE_BASE >> 60) {
+        unsigned long phys = addr & TO_PHYS_MASK;
+
+        /* pfn_valid() is true for a whole 512 MB section that has any memory.
+         * RAM is below 256 MB and from 2 GB up to high_memory. */
         return !((addr << 4) >> (DMW_PABITS + 4)) &&
-               pfn_valid(PFN_DOWN(addr & TO_PHYS_MASK));
+               addr < (unsigned long)high_memory &&
+               (phys < (256UL << 20) || phys >= (2UL << 30)) &&
+               pfn_valid(PFN_DOWN(phys));
+    }
     if (addr >> 60 == 0x8 || addr >> 60 == 0xa)         /* uncached */
         return !((addr << 4) >> (DMW_PABITS + 4));
     return addr >= -(1UL << cpu_vabits);                /* translated */
