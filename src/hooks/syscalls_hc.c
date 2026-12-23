@@ -20,6 +20,7 @@
 #include <trace/syscall.h>
 #include <asm/syscall.h>
 #include "syscalls_hc.h"
+#include "syscall_nesting.h"
 #include "portal/igloo_ring.h"
 #include "args.h"
 #include "portal/portal.h"
@@ -66,6 +67,7 @@ struct syscall_name_cache_entry {
     u32 normalized_hash;
     u16 normalized_len;
     bool is_sendto;
+    bool not_recorded;    /* see syscall_nesting.h */
     struct hlist_node hlist;
 };
 
@@ -74,6 +76,7 @@ struct syscall_name_info {
     u32 normalized_hash;
     u16 normalized_len;
     bool is_sendto;
+    bool not_recorded;
 };
 
 #define SYSCALL_NAME_PTR_CACHE_BITS 8
@@ -92,6 +95,7 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
         .normalized_hash = 0,
         .normalized_len = 0,
         .is_sendto = false,
+        .not_recorded = false,
     };
     const char *normalized_name;
     unsigned long key;
@@ -109,6 +113,7 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
             info.normalized_hash = entry->normalized_hash;
             info.normalized_len = entry->normalized_len;
             info.is_sendto = entry->is_sendto;
+            info.not_recorded = entry->not_recorded;
             rcu_read_unlock();
             return info;
         }
@@ -120,6 +125,7 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
     info.normalized_hash = syscall_normalized_name_hash(normalized_name);
     info.normalized_len = normalized_name ? strlen(normalized_name) : 0;
     info.is_sendto = normalized_name && strcmp(normalized_name, "sendto") == 0;
+    info.not_recorded = syscall_not_recorded(normalized_name);
 
     if (atomic_read(&syscall_name_ptr_cache_count) >= SYSCALL_NAME_PTR_CACHE_MAX) {
         return info;
@@ -135,6 +141,7 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
     entry->normalized_hash = info.normalized_hash;
     entry->normalized_len = info.normalized_len;
     entry->is_sendto = info.is_sendto;
+    entry->not_recorded = info.not_recorded;
 
     spin_lock(&syscall_name_ptr_cache_lock);
     hash_for_each_possible(syscall_name_ptr_cache, existing, hlist, key) {
@@ -873,7 +880,9 @@ static bool syscall_entry_handler(const char *syscall_name, long *skip_ret_val, 
     if (current->flags & PF_KTHREAD) {
         return 0;
     }
+    /* Return hooks need the entry too: it records the outer call. */
     if (atomic_read(&global_syscall_enter_hook_count) == 0 &&
+            atomic_read(&global_syscall_return_hook_count) == 0 &&
             !portalcall_fastpath_is_enabled()) {
         return 0;
     }
@@ -885,11 +894,16 @@ static bool syscall_entry_handler(const char *syscall_name, long *skip_ret_val, 
         *skip_ret_val = 0;
         return 1;
     }
+    if (syscall_nesting_enter(args, name_info.not_recorded)) {
+        return 0;
+    }
     return process_syscall_hooks(true, syscall_name, &name_info, argc, safe_args, setter_func, skip_ret_val, 0);
 }
 
 // Return handler for system calls
 static long syscall_ret_handler(const char *syscall_name, long orig_ret, int argc, const unsigned long args[]){
+    struct syscall_task *outer;
+
     check_portal_interrupt();
     if (!args) {
         return orig_ret;
@@ -897,10 +911,14 @@ static long syscall_ret_handler(const char *syscall_name, long orig_ret, int arg
     if (current->flags & PF_KTHREAD) {
         return orig_ret;
     }
-    if (atomic_read(&global_syscall_return_hook_count) == 0) {
+    if (syscall_nesting_return(args, &outer)) {
         return orig_ret;
     }
-    return process_syscall_hooks(false, syscall_name, NULL, argc, args, NULL, NULL, orig_ret);
+    if (atomic_read(&global_syscall_return_hook_count) != 0) {
+        orig_ret = process_syscall_hooks(false, syscall_name, NULL, argc, args, NULL, NULL, orig_ret);
+    }
+    syscall_nesting_leave(outer);
+    return orig_ret;
 }
 
 int syscalls_hc_init(void) {

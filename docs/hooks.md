@@ -46,6 +46,14 @@ compat-specific prefixes (`sys_`, `_sys_`, `compat_sys_`, `arm64_sys_`,
 `riscv_sys_`), so a single hook name matches across architectures. Hooks are
 kept in an RCU-protected hash table keyed by normalized name.
 
+Hooks see the system calls a program makes, not those the kernel makes to carry
+them out. Before 4.17 the kernel implements some calls with another one: a
+program's `access()` runs `sys_faccessat()` too. Only `access` reaches the hooks,
+as on newer kernels, so a hook on `faccessat` sees only programs that call it
+themselves. `socketcall`, `ipc` and MIPS's `32_*` entries for 32-bit programs are
+the exception: hooks see them and the call they lead to, which says what the
+program asked for. See `src/hooks/syscall_nesting.h`.
+
 When a hook fires, the host receives a `struct syscall_event` carrying the
 arguments, program counter, task, `pt_regs`, return value, and syscall name. The
 host can set `skip_syscall` to suppress the real syscall — this is how Penguin
