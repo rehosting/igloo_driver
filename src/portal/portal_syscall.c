@@ -16,7 +16,7 @@ extern atomic_t global_syscall_enter_hook_count;
 extern atomic_t global_syscall_return_hook_count;
 extern atomic_t global_syscall_str_filter_hook_count;
 
-// Using normalize_syscall_name and syscall_name_hash from syscalls_hc.h
+// Using syscall_hook_name and syscall_normalized_name_hash from syscalls_hc.h
 
 // Using direct pointer addressing instead of ID lookup
 
@@ -46,7 +46,7 @@ void handle_op_register_syscall_hook(portal_region *mem_region)
     // Cache the normalized syscall name for fast matching
     if (kernel_hook->hook.name[0] != '\0') {
         strncpy(kernel_hook->normalized_name,
-                normalize_syscall_name(kernel_hook->hook.name),
+                syscall_hook_name(kernel_hook->hook.name),
                 SYSCALL_NAME_MAX_LEN - 1);
         kernel_hook->normalized_name[SYSCALL_NAME_MAX_LEN - 1] = '\0';
         kernel_hook->normalized_name_hash =
@@ -76,8 +76,8 @@ void handle_op_register_syscall_hook(portal_region *mem_region)
         hlist_add_head_rcu(&kernel_hook->name_hlist, &syscall_all_hooks);
     } else if (kernel_hook->hook.name[0] != '\0') {
         // Add to hash table based on syscall name
-        u32 name_hash = syscall_name_hash(kernel_hook->hook.name);
-        hash_add_rcu(syscall_name_table, &kernel_hook->name_hlist, name_hash);
+        hash_add_rcu(syscall_name_table, &kernel_hook->name_hlist,
+                     kernel_hook->normalized_name_hash);
     }
     
     spin_unlock(&syscall_hook_lock);

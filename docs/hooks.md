@@ -50,6 +50,12 @@ compat-specific prefixes (`sys_`, `_sys_`, `compat_sys_`, `arm64_sys_`,
 `riscv_sys_`), so a single hook name matches across architectures. Hooks are
 kept in an RCU-protected hash table keyed by normalized name.
 
+On a 64-bit kernel, some calls of 32-bit programs have an entry of their own in
+the kernel, with another name and with 64-bit arguments in two halves
+(`aarch32_pread64`, `32_pread`, ...). Hooks see them as the usual call, with its
+arguments: `pread64(fd, buf, count, pos)`. `src/hooks/compat_syscalls.h` lists
+them, and those that are still different.
+
 When a hook fires, the host receives a `struct syscall_event` carrying the
 arguments, program counter, task, `pt_regs`, return value, and syscall name. The
 host can set `skip_syscall` to suppress the real syscall — this is how Penguin

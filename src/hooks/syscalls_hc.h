@@ -561,20 +561,11 @@ static inline const char *normalize_syscall_name(const char *name)
     return name;
 }
 
-/* Hash a syscall name for lookups - normalizes the name first */
-static inline u32 syscall_name_hash(const char *str)
-{
-    const char *normalized;
-    if (!str)
-        return 0;
-    
-    // First normalize the syscall name to handle various prefixes
-    normalized = normalize_syscall_name(str);
-    
-    return full_name_hash(NULL, normalized, strlen(normalized));
-}
+/* The name a hook is matched by, for the name it was registered with: also the
+ * usual name for one in compat_syscalls.h. */
+const char *syscall_hook_name(const char *name);
 
-/* Hash a syscall name for lookups - normalizes the name first */
+/* Hash a normalized syscall name for lookups */
 static inline u32 syscall_normalized_name_hash(const char *str)
 {
     if (!str)

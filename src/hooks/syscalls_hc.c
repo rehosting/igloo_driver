@@ -20,6 +20,7 @@
 #include <trace/syscall.h>
 #include <asm/syscall.h>
 #include "syscalls_hc.h"
+#include "compat_syscalls.h"
 #include "portal/igloo_ring.h"
 #include "args.h"
 #include "portal/portal.h"
@@ -68,6 +69,7 @@ struct syscall_name_cache_entry {
     bool is_sendto;
     bool wide_known;            /* wide_args is set */
     u8 wide_args;               /* see struct syscall_name_info */
+    const struct compat_syscall *compat;
     struct hlist_node hlist;
 };
 
@@ -78,6 +80,8 @@ struct syscall_name_info {
     bool is_sendto;
     u8 wide_args;               /* 32-bit kernels: bit i set if argument i
                                  * is 8 bytes (igloo_syscall_arg_value64()) */
+    const struct compat_syscall *compat;    /* the kernel's name and arguments
+                                 * differ; the fields above are the usual ones */
 };
 
 #define SYSCALL_NAME_PTR_CACHE_BITS 8
@@ -132,6 +136,7 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
         .normalized_len = 0,
         .is_sendto = false,
         .wide_args = 0,
+        .compat = NULL,
     };
     const char *normalized_name;
     unsigned long key;
@@ -149,6 +154,7 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
             info.normalized_hash = entry->normalized_hash;
             info.normalized_len = entry->normalized_len;
             info.is_sendto = entry->is_sendto;
+            info.compat = entry->compat;
             if (BITS_PER_LONG == 32) {
                 if (setter && !smp_load_acquire(&entry->wide_known)) {
                     entry->wide_args = find_wide_args(setter, argc);
@@ -163,11 +169,16 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
     rcu_read_unlock();
 
     normalized_name = normalize_syscall_name(syscall_name);
+    info.compat = find_compat_syscall(normalized_name);
+    if (info.compat)
+        normalized_name = info.compat->name;
     info.normalized_name = normalized_name;
     info.normalized_hash = syscall_normalized_name_hash(normalized_name);
     info.normalized_len = normalized_name ? strlen(normalized_name) : 0;
     info.is_sendto = normalized_name && strcmp(normalized_name, "sendto") == 0;
-    if (setter)
+    if (info.compat)
+        info.wide_args = compat_syscall_wide(info.compat);
+    else if (setter)
         info.wide_args = find_wide_args(setter, argc);
 
     if (atomic_read(&syscall_name_ptr_cache_count) >= SYSCALL_NAME_PTR_CACHE_MAX) {
@@ -185,7 +196,8 @@ static inline struct syscall_name_info get_syscall_name_info(const char *syscall
     entry->normalized_len = info.normalized_len;
     entry->is_sendto = info.is_sendto;
     entry->wide_args = info.wide_args;
-    entry->wide_known = setter != NULL;
+    entry->wide_known = setter != NULL || info.compat;
+    entry->compat = info.compat;
 
     spin_lock(&syscall_name_ptr_cache_lock);
     hash_for_each_possible(syscall_name_ptr_cache, existing, hlist, key) {
@@ -869,6 +881,54 @@ static long process_syscall_hooks(
     }
 }
 
+/* The name a hook is matched by, for the name it was registered with. */
+const char *syscall_hook_name(const char *name)
+{
+    const char *normalized = normalize_syscall_name(name);
+    const struct compat_syscall *cs = find_compat_syscall(normalized);
+
+    return cs ? cs->name : normalized;
+}
+
+/* The arguments of the usual call, from those of the kernel's (raw). slots
+ * gets their addresses, as the kernel passes its own. */
+static void compat_args_load(const struct compat_syscall *cs, const unsigned long raw[],
+                             u64 vals[], unsigned long slots[])
+{
+    int i;
+
+    for (i = 0; i < cs->argc; i++) {
+        u8 a = cs->arg[i];
+
+        if (a & COMPAT_PAIR)
+            vals[i] = (u64)(u32)igloo_syscall_arg_value(raw, COMPAT_HI(a)) << 32 |
+                      (u32)igloo_syscall_arg_value(raw, COMPAT_LO(a));
+        else
+            *(unsigned long *)&vals[i] = igloo_syscall_arg_value(raw, a);
+        slots[i] = (unsigned long)&vals[i];
+    }
+}
+
+/* Put the arguments that a hook changed back into the kernel's. */
+static void compat_args_store(const struct compat_syscall *cs, const unsigned long raw[],
+                              const u64 old[], const u64 vals[])
+{
+    int i;
+
+    for (i = 0; i < cs->argc; i++) {
+        u8 a = cs->arg[i];
+
+        if (vals[i] == old[i])
+            continue;
+        if (a & COMPAT_PAIR) {
+            igloo_syscall_arg_set(raw, COMPAT_HI(a), 0, vals[i] >> 32);
+            igloo_syscall_arg_set(raw, COMPAT_LO(a), 0, (u32)vals[i]);
+        } else {
+            igloo_syscall_arg_set(raw, a, 0, *(const unsigned long *)&vals[i]);
+        }
+    }
+}
+
 //Entry handler for system calls
 static bool syscall_entry_handler(const char *syscall_name, long *skip_ret_val, int argc, const unsigned long args[], igloo_syscall_setter_t setter_func)
 {
@@ -898,11 +958,25 @@ static bool syscall_entry_handler(const char *syscall_name, long *skip_ret_val, 
         *skip_ret_val = 0;
         return 1;
     }
+    if (unlikely(name_info.compat)) {
+        u64 vals[IGLOO_SYSCALL_MAXARGS] = { 0 }, old[IGLOO_SYSCALL_MAXARGS];
+        unsigned long slots[IGLOO_SYSCALL_MAXARGS];
+        bool skip;
+
+        compat_args_load(name_info.compat, args, vals, slots);
+        memcpy(old, vals, sizeof(old));
+        skip = process_syscall_hooks(true, syscall_name, &name_info, name_info.compat->argc,
+                                     slots, skip_ret_val, 0);
+        compat_args_store(name_info.compat, args, old, vals);
+        return skip;
+    }
     return process_syscall_hooks(true, syscall_name, &name_info, argc, safe_args, skip_ret_val, 0);
 }
 
 // Return handler for system calls
 static long syscall_ret_handler(const char *syscall_name, long orig_ret, int argc, const unsigned long args[]){
+    struct syscall_name_info name_info;
+
     check_portal_interrupt();
     if (!args) {
         return orig_ret;
@@ -913,7 +987,16 @@ static long syscall_ret_handler(const char *syscall_name, long orig_ret, int arg
     if (atomic_read(&global_syscall_return_hook_count) == 0) {
         return orig_ret;
     }
-    return process_syscall_hooks(false, syscall_name, NULL, argc, args, NULL, orig_ret);
+    name_info = get_syscall_name_info(syscall_name, NULL, argc);
+    if (unlikely(name_info.compat)) {
+        u64 vals[IGLOO_SYSCALL_MAXARGS] = { 0 };
+        unsigned long slots[IGLOO_SYSCALL_MAXARGS];
+
+        compat_args_load(name_info.compat, args, vals, slots);
+        return process_syscall_hooks(false, syscall_name, &name_info, name_info.compat->argc,
+                                     slots, NULL, orig_ret);
+    }
+    return process_syscall_hooks(false, syscall_name, &name_info, argc, args, NULL, orig_ret);
 }
 
 int syscalls_hc_init(void) {
