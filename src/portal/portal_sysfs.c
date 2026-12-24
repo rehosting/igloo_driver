@@ -12,6 +12,7 @@
 #include <linux/kallsyms.h>
 #include <linux/device.h>
 #include <linux/platform_device.h>
+#include <linux/rtnetlink.h>
 
 /*
  * Portal sysfs: host-modelled files and dirs in /sys.
@@ -35,6 +36,14 @@
  *   - attribute-group dirs (statistics/, power/, queues/...): kn->priv is the
  *     OWNING kobject, so files go in with sysfs_add_file_to_group().
  *   - files used as a dir: -ENOTDIR.
+ *
+ * A netdev's dir is visible before the kernel has filled it: register_netdevice()
+ * adds the kobject, then its attributes and groups (address, statistics/,
+ * bonding/), then queues/, and a bridge adds bridge/ from the NETDEV_REGISTER
+ * notifier. A portal entry that takes one of those names first makes the
+ * kernel's own creation fail with -EEXIST. All of that, and the removal, runs
+ * under rtnl, so the portal takes rtnl to look up or add anything below a
+ * netdev: it sees the dir complete or gone, never in between.
  *
  * Refusals reach the host as -errno (portal_reply_errno(); the values are in
  * portal_abi.h). Every failure the host can act on has its own errno, so
@@ -203,6 +212,7 @@ struct portal_sysfs_dir {
     struct kobject *created; /* portal-created: our kobject (initial ref); else NULL */
     struct kernfs_node *kn;  /* the dir node (one kernfs ref held) */
     char *group;             /* non-NULL: attribute-group dir of the node's kobject */
+    bool netdev;             /* a netdev's dir or below one: add entries under rtnl */
     char *name;             /* requested component name, for dedup */
     struct list_head list;
 };
@@ -216,7 +226,12 @@ struct portal_sysfs_entry {
 
 /* One mutex serialises every portal sysfs op: lookups, the dedup check and
  * the create must be atomic with respect to each other. Ops run in process
- * context (portal hypercalls), so sleeping is fine. */
+ * context (portal hypercalls), so sleeping is fine.
+ *
+ * Lock order: portal_sysfs_lock, then rtnl, then the kernfs locks (the kernel
+ * takes those under rtnl too). The host sends these ops only in portal windows,
+ * whose callers hold no locks (see check_portal_interrupt()), so nothing waits
+ * for portal_sysfs_lock with rtnl held. */
 static DEFINE_MUTEX(portal_sysfs_lock);
 static LIST_HEAD(sysfs_entry_list);
 static atomic_t sysfs_entry_id = ATOMIC_INIT(1);
@@ -512,6 +527,19 @@ static int portal_sysfs_add_file(struct kernfs_node *kn_dir, struct kobject *kob
     return sysfs_create_file(kobj, attr);
 }
 
+/* A struct net_device's kobject. Only struct device's ktype uses
+ * dev_sysfs_ops, so the container_of() is safe. */
+static bool portal_kobj_is_netdev(struct kobject *kobj)
+{
+    struct device *dev;
+
+    if (!portal_dev_sysfs_ops || !get_ktype(kobj) ||
+        get_ktype(kobj)->sysfs_ops != portal_dev_sysfs_ops)
+        return false;
+    dev = container_of(kobj, struct device, kobj);
+    return dev->class && dev->class->name && strcmp(dev->class->name, "net") == 0;
+}
+
 static bool portal_kobj_is_ours(struct kobject *kobj)
 {
     return get_ktype(kobj) == &portal_dir_ktype;
@@ -541,6 +569,7 @@ struct portal_sysfs_lookup {
     struct kernfs_node *kn;    /* found: the dir node (link target), referenced */
     bool ours;                 /* found: a portal-created dir */
     bool group;                /* found: an attribute-group dir of ->kobj */
+    bool netdev;               /* found: a netdev's dir, or a group in it */
     bool parent_ns;            /* parent kernfs dir is namespaced */
     enum kobj_ns_type ns_type; /* ... and its ns type */
 };
@@ -638,6 +667,7 @@ static int portal_sysfs_resolve_child(struct portal_sysfs_dir *pdir,
         if (!ret) {
             /* Only the node is kept: see struct portal_sysfs_dir. */
             res->ours = portal_kobj_is_ours(kobj);
+            res->netdev = portal_kobj_is_netdev(kobj);
             kernfs_get(target);
             res->kn = target;
         }
@@ -653,7 +683,7 @@ out_parent:
  * the entry) as dir @name. */
 static int portal_sysfs_track_dir(int parent_id, const char *name,
                                   struct kobject *created, struct kernfs_node *kn,
-                                  bool group, int *id)
+                                  bool group, bool netdev, int *id)
 {
     struct portal_sysfs_dir *dir;
 
@@ -668,6 +698,7 @@ static int portal_sysfs_track_dir(int parent_id, const char *name,
         if (!dir->group)
             goto nomem;
     }
+    dir->netdev = netdev;
     dir->created = created;
     dir->kn = kn;
     dir->parent_id = parent_id;
@@ -686,30 +717,15 @@ nomem:
  * -------------------------------------------------------------------------
  */
 
-static int portal_sysfs_create_file(struct portal_sysfs_create_req *req, int *id_out)
+static int portal_sysfs_create_file_in(struct portal_sysfs_create_req *req,
+                                       struct portal_sysfs_dir *pdir, int *id_out)
 {
-    struct portal_sysfs_dir *pdir;
     struct kernfs_node *kn_dir, *kn_old;
     struct kobject *kobj;
     bool gone;
     struct portal_sysfs_entry *pe, *pe_old = NULL;
     char *entry_name = req->path;
     int ret;
-
-    if (!portal_sysfs_name_ok(entry_name))
-        return -EINVAL;
-    if (resolve_sysfs_symbols() < 0)
-        return -ENODEV;
-
-    /* The sysfs root has no kobject, so there is nothing to hang a
-     * kobj_attribute on (main used kernel_kobj->parent, which is NULL). */
-    if (req->parent_id == 0) {
-        pr_info("portal_sysfs: refusing '%s' at the sysfs root\n", entry_name);
-        return -EOPNOTSUPP;
-    }
-    pdir = find_sysfs_dir_by_id(req->parent_id);
-    if (!pdir)
-        return -ENOENT;
 
     kn_dir = portal_dir_kn_get(pdir);
     if (!kn_dir) {
@@ -818,6 +834,36 @@ out_dir:
     return ret;
 }
 
+static int portal_sysfs_create_file(struct portal_sysfs_create_req *req, int *id_out)
+{
+    struct portal_sysfs_dir *pdir;
+    int ret;
+
+    if (!portal_sysfs_name_ok(req->path))
+        return -EINVAL;
+    if (resolve_sysfs_symbols() < 0)
+        return -ENODEV;
+
+    /* The sysfs root has no kobject, so there is nothing to hang a
+     * kobj_attribute on (main used kernel_kobj->parent, which is NULL). */
+    if (req->parent_id == 0) {
+        pr_info("portal_sysfs: refusing '%s' at the sysfs root\n", req->path);
+        return -EOPNOTSUPP;
+    }
+    pdir = find_sysfs_dir_by_id(req->parent_id);
+    if (!pdir)
+        return -ENOENT;
+
+    /* Not between a netdev's kobject_add() and the attribute this file
+     * replaces: the kernel's would then collide with ours. */
+    if (pdir->netdev)
+        rtnl_lock();
+    ret = portal_sysfs_create_file_in(req, pdir, id_out);
+    if (pdir->netdev)
+        rtnl_unlock();
+    return ret;
+}
+
 void handle_op_sysfs_create_file(portal_region *mem_region)
 {
     struct portal_sysfs_create_req *req = (struct portal_sysfs_create_req *)PORTAL_DATA(mem_region);
@@ -843,28 +889,20 @@ void handle_op_sysfs_create_file(portal_region *mem_region)
  * -------------------------------------------------------------------------
  */
 
-static int portal_sysfs_lookup_dir(struct portal_sysfs_create_req *req, int *id_out)
+/* Find the child dir req->path of @pdir (NULL: the sysfs root), or create it. */
+static int portal_sysfs_lookup_dir_in(struct portal_sysfs_create_req *req,
+                                      struct portal_sysfs_dir *pdir, int *id_out)
 {
-    struct portal_sysfs_dir *pdir = NULL, *dir;
+    struct portal_sysfs_dir *dir;
     struct portal_sysfs_lookup res;
     struct kobject *new_kobj = NULL, *pkobj = NULL;
     struct kernfs_node *kn_new;
     char *dir_name = req->path;
     int ret;
 
-    if (!portal_sysfs_name_ok(dir_name))
-        return -EINVAL;
-    if (resolve_sysfs_symbols() < 0)
-        return -ENODEV;
-
-    if (req->parent_id) {
-        pdir = find_sysfs_dir_by_id(req->parent_id);
-        if (!pdir)
-            return -ENOENT;
-        if (portal_dir_stale(pdir)) {
-            pr_info("portal_sysfs: parent of '%s' was removed by the kernel\n", dir_name);
-            return -ENOENT;
-        }
+    if (pdir && portal_dir_stale(pdir)) {
+        pr_info("portal_sysfs: parent of '%s' was removed by the kernel\n", dir_name);
+        return -ENOENT;
     }
 
     /* Dedup on the requested (parent_id, name), not on kobj->parent: a
@@ -888,7 +926,8 @@ static int portal_sysfs_lookup_dir(struct portal_sysfs_create_req *req, int *id_
             return -EEXIST;
         }
         ret = portal_sysfs_track_dir(req->parent_id, dir_name, NULL, res.kn,
-                                     res.group, id_out);
+                                     res.group, res.netdev || (pdir && pdir->netdev),
+                                     id_out);
         if (ret) {
             internal_kernfs_put(res.kn);
             return ret;
@@ -952,11 +991,37 @@ static int portal_sysfs_lookup_dir(struct portal_sysfs_create_req *req, int *id_
      * deactivates the node but leaves our pointer), so this read is safe. */
     kn_new = new_kobj->sd;
     kernfs_get(kn_new);
-    ret = portal_sysfs_track_dir(req->parent_id, dir_name, new_kobj, kn_new, false, id_out);
+    ret = portal_sysfs_track_dir(req->parent_id, dir_name, new_kobj, kn_new, false,
+                                 pdir && pdir->netdev, id_out);
     if (ret) {
         internal_kernfs_put(kn_new);
         kobject_put(new_kobj); /* last ref: removes the dir and frees it */
     }
+    return ret;
+}
+
+static int portal_sysfs_lookup_dir(struct portal_sysfs_create_req *req, int *id_out)
+{
+    struct portal_sysfs_dir *pdir = NULL;
+    int ret;
+
+    if (!portal_sysfs_name_ok(req->path))
+        return -EINVAL;
+    if (resolve_sysfs_symbols() < 0)
+        return -ENODEV;
+
+    if (req->parent_id) {
+        pdir = find_sysfs_dir_by_id(req->parent_id);
+        if (!pdir)
+            return -ENOENT;
+    }
+
+    /* "Missing" is only final once registration is over (see the top). */
+    if (pdir && pdir->netdev)
+        rtnl_lock();
+    ret = portal_sysfs_lookup_dir_in(req, pdir, id_out);
+    if (pdir && pdir->netdev)
+        rtnl_unlock();
     return ret;
 }
 
