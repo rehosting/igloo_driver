@@ -23,6 +23,7 @@
 #include <linux/blk-mq.h>
 
 #include "portal_devfs.h"
+#include "portal_devtmpfs.h"
 #include "portal_mmap.h"
 
 // Request to create a directory in devfs
@@ -46,6 +47,11 @@ struct portal_devfs_create_req {
     struct igloo_dev_ops ops;
     int replace;
     int parent_id;
+    // 1: if /dev/<name> is another device's node, take it over. 0: refuse with
+    // EEXIST. (`replace` only concerns the device number.) Block devices are
+    // always refused.
+    int replace_node;
+    int host_abi;   // PORTAL_PSEUDOFILE_ABI from hosts that decode errnos
     // periodic poll heartbeat: if > 0, arm a self-rearming kernel timer that
     // marks this node readable every poll_interval_ms and wakes poll_wq. Lets a
     // poll()/epoll(timeout=-1) main loop advance at a fixed cadence (models a
@@ -669,6 +675,21 @@ void handle_op_devfs_create_device(portal_region *mem_region)
         return;
     }
 
+    // A disk's node is named after the disk, without the directory
+    ret = igloo_devnode_check(req->is_block ? req->name : final_device_name,
+                              req->is_block ? S_IFBLK : S_IFCHR,
+                              req->major >= 0 ? MKDEV(req->major, req->minor) : 0,
+                              req->replace_node && !req->is_block);
+    if (ret) {
+        // Info: the host reports it, or left the node in place on purpose
+        printk(KERN_INFO "portal_devfs: not creating /dev/%s: error %d%s\n",
+               final_device_name, ret, ret == -EEXIST ? " (the path exists)" : "");
+        kfree(final_device_name);
+        portal_reply_pseudofile_error(mem_region, ret, req->host_abi);
+        return;
+    }
+    ret = -ENOMEM;
+
     pe = kzalloc(sizeof(*pe), GFP_KERNEL);
     if (!pe) {
         kfree(final_device_name);
@@ -842,8 +863,16 @@ void handle_op_devfs_create_device(portal_region *mem_region)
 
         pe->device = device_create(portal_class, NULL, devt, NULL, "%s", final_device_name);
         if (IS_ERR(pe->device)) {
+            ret = PTR_ERR(pe->device);
+        } else {
+            // device_create() succeeds even if /dev/<name> is another device
+            ret = igloo_devnode_claim(final_device_name, pe->mode, devt, req->replace_node);
+            if (ret)
+                device_destroy(portal_class, devt);
+        }
+        if (ret) {
             printk(KERN_ERR "portal_devfs: failed to create char device /dev/%s: "
-                   "device_create error %ld\n", final_device_name, PTR_ERR(pe->device));
+                   "error %d\n", final_device_name, ret);
             spin_lock(&devfs_entry_lock);
             list_del(&pe->list);
             spin_unlock(&devfs_entry_lock);
@@ -860,7 +889,7 @@ void handle_op_devfs_create_device(portal_region *mem_region)
              * "a/b" vs "a!b").
              */
             kfree(final_device_name);
-            mem_region->header.op = HYPER_RESP_WRITE_FAIL;
+            portal_reply_pseudofile_error(mem_region, ret, req->host_abi);
             return;
         }
 
