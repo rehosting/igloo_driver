@@ -22,9 +22,10 @@ bool igloo_is_kernel_addr(unsigned long addr)
     /*
      * RISC-V has multiple kernel virtual ranges. Kernel stacks can live below
      * PAGE_OFFSET/KERNEL_LINK_ADDR (for example ff20... on the 6.13 virt
-     * kernels), so classify against the user/kernel split instead.
+     * kernels), so classify against the user/kernel split instead. TASK_SIZE
+     * is smaller in a riscv32 program, and the end of its stack is above it.
      */
-    return addr >= TASK_SIZE;
+    return addr >= TASK_SIZE_MAX;
     
 #elif defined(CONFIG_PPC)
     return is_kernel_addr(addr);
