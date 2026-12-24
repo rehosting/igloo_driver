@@ -446,11 +446,11 @@ static void rw_putc(struct row_writer *w, char c)
 }
 
 /* Python's f"{v:#x}" of an unsigned value: 0x0, 0x1f, ... */
-static void rw_hex(struct row_writer *w, unsigned long v)
+static void rw_hex(struct row_writer *w, u64 v)
 {
     char tmp[24];
 
-    snprintf(tmp, sizeof(tmp), "0x%lx", v);
+    snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)v);
     rw_puts(w, tmp);
 }
 
@@ -727,7 +727,7 @@ static void syscall_log_text_build(struct syscall_log_row *row,
             rw_puts(&w, spec->suf[i]);
             break;
         default:
-            rw_hex(&w, v);
+            rw_hex(&w, ev->args[i]);
             break;
         }
         rw_putc(&w, '\0');

@@ -39,14 +39,15 @@ enum value_filter_type {
                                             * (an unreadable string counts as "does not") */
 };
 
-/* Value filter structure for complex comparisons */
+/* Value filter structure for complex comparisons. The numbers are 64-bit on
+ * every guest: a 32-bit one has 64-bit syscall arguments too. */
 struct value_filter {
     bool enabled;                    /* Is this filter enabled? */
     enum value_filter_type type;     /* Type of comparison */
-    long value;                      /* Primary value for comparison */
-    long min_value;                  /* Minimum value for range filter */
-    long max_value;                  /* Maximum value for range filter */
-    unsigned long bitmask;           /* Bitmask for bit operations */
+    s64 value;                       /* Primary value for comparison */
+    s64 min_value;                   /* Minimum value for range filter */
+    s64 max_value;                   /* Maximum value for range filter */
+    u64 bitmask;                     /* Bitmask for bit operations */
     char *pattern;                   /* String value for string comparisons */
     u32 pattern_len;                 /* Length of string pattern */
 };
@@ -188,7 +189,7 @@ struct syscall_hook {
      * firmware-under-analysis process subtree (tasks outside the initial UTS
      * namespace), skipping Penguin's own infrastructure. Logging (read-only)
      * hooks set this; intervention hooks leave it clear so they still apply
-     * everywhere. */
+     * everywhere. An on_all hook also needs scope_filter_explicit. */
     bool scope_filter_enabled;
 
     /* Argument filtering with complex comparisons */
@@ -210,6 +211,12 @@ struct syscall_hook {
     bool exec_event; /* with read_only: entry snapshot instead of the live
                       * callback (a hook that may intervene stays live) */
     u64 subscription_id; /* nonzero host generation, never a guest address */
+
+    /* The caller asked for the scope in scope_filter_enabled; it is not the
+     * host's default. An on_all hook ignores the scope without this: the
+     * host's default is firmware only, and on_all hooks see every process
+     * unless told otherwise. 0 from a host that predates the field. */
+    bool scope_filter_explicit;
 };
 
 #define SYSCALL_COMM_LEN 16                /* TASK_COMM_LEN */
@@ -289,6 +296,8 @@ struct kernel_syscall_hook {
     struct hlist_node hlist;      /* For tracking in main hash table */
     struct hlist_node name_hlist; /* For tracking in name-based hash table */
     bool in_use;                  /* Whether this slot is used */
+    bool match_all;               /* on_all with nothing to check per call but
+                                   * enabled and the return-value filter */
     struct rcu_head rcu;          /* For RCU freeing */
     char normalized_name[SYSCALL_NAME_MAX_LEN]; /* Cached normalized syscall name */
     u32 normalized_name_hash;     /* Cached full hash of normalized_name */
@@ -307,6 +316,14 @@ bool portalcall_fastpath_should_skip(bool is_sendto,
                                      int argc,
                                      const unsigned long args[]);
 
+/*
+ * args[] holds the addresses of the syscall wrapper's parameters. The kernel
+ * declares each one (__SC_LONG) as a long, or as a long long if its type is
+ * one: on a 32-bit kernel, 8 bytes for a loff_t or u64 and 4 for the rest.
+ * Which ones are 8 bytes there is struct syscall_name_info.wide_args.
+ */
+
+/* An argument that is not wide: a pointer, an fd, a size. */
 static inline unsigned long igloo_syscall_arg_value(const unsigned long args[],
                                                     int index)
 {
@@ -322,6 +339,36 @@ static inline unsigned long igloo_syscall_arg_value(const unsigned long args[],
     }
 
     return get_unaligned((unsigned long *)arg_slot);
+}
+
+/* The whole of an argument. wide: a bit per argument, from wide_args. */
+static inline u64 igloo_syscall_arg_value64(const unsigned long args[],
+                                            int index, u8 wide)
+{
+#if BITS_PER_LONG == 32
+    if (wide & (1 << index)) {
+        unsigned long slot = args[index];
+
+        return slot && !IS_ERR_VALUE(slot) ? get_unaligned((u64 *)slot) : 0;
+    }
+#endif
+    return igloo_syscall_arg_value(args, index);
+}
+
+static inline void igloo_syscall_arg_set(const unsigned long args[],
+                                         int index, u8 wide, u64 value)
+{
+    unsigned long slot = args[index];
+
+    if (!slot || IS_ERR_VALUE(slot))
+        return;
+#if BITS_PER_LONG == 32
+    if (wide & (1 << index)) {
+        put_unaligned(value, (u64 *)slot);
+        return;
+    }
+#endif
+    put_unaligned((unsigned long)value, (unsigned long *)slot);
 }
 
 /* Unregister a syscall hook using its pointer */
@@ -393,6 +440,27 @@ static inline bool syscall_hook_has_str_filter(const struct syscall_hook *h)
             return true;
     }
     return str_filter_valid(&h->retval_filter);
+}
+
+/* The hook's scope applies: see scope_filter_explicit. */
+static inline bool syscall_hook_scoped(const struct syscall_hook *h)
+{
+    return h->scope_filter_enabled && (!h->on_all || h->scope_filter_explicit);
+}
+
+/* For kernel_syscall_hook.match_all */
+static inline bool syscall_hook_matches_all(const struct syscall_hook *h)
+{
+    int i;
+
+    if (!h->on_all || h->pid_filter_enabled || h->comm_filter_enabled ||
+        syscall_hook_scoped(h))
+        return false;
+    for (i = 0; i < IGLOO_SYSCALL_MAXARGS; i++) {
+        if (h->arg_filters[i].enabled)
+            return false;
+    }
+    return true;
 }
 
 /*
@@ -493,20 +561,11 @@ static inline const char *normalize_syscall_name(const char *name)
     return name;
 }
 
-/* Hash a syscall name for lookups - normalizes the name first */
-static inline u32 syscall_name_hash(const char *str)
-{
-    const char *normalized;
-    if (!str)
-        return 0;
-    
-    // First normalize the syscall name to handle various prefixes
-    normalized = normalize_syscall_name(str);
-    
-    return full_name_hash(NULL, normalized, strlen(normalized));
-}
+/* The name a hook is matched by, for the name it was registered with: also the
+ * usual name for one in compat_syscalls.h. */
+const char *syscall_hook_name(const char *name);
 
-/* Hash a syscall name for lookups - normalizes the name first */
+/* Hash a normalized syscall name for lookups */
 static inline u32 syscall_normalized_name_hash(const char *str)
 {
     if (!str)

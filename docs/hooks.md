@@ -29,6 +29,10 @@ boundary:
 - **By argument value** — each argument can carry a `struct value_filter`.
 - **By return value** — the return value has its own filter.
 
+`on_all` hooks honour the same filters. An argument filter is skipped for a
+syscall that has no such argument, on any hook, so an `on_all` hook that filters
+on an argument also sees the syscalls that don't have it.
+
 The `value_filter` comparison types cover far more than equality:
 
 | Category | Types |
@@ -46,6 +50,12 @@ compat-specific prefixes (`sys_`, `_sys_`, `compat_sys_`, `arm64_sys_`,
 `riscv_sys_`), so a single hook name matches across architectures. Hooks are
 kept in an RCU-protected hash table keyed by normalized name.
 
+On a 64-bit kernel, some calls of 32-bit programs have an entry of their own in
+the kernel, with another name and with 64-bit arguments in two halves
+(`aarch32_pread64`, `32_pread`, ...). Hooks see them as the usual call, with its
+arguments: `pread64(fd, buf, count, pos)`. `src/hooks/compat_syscalls.h` lists
+them, and those that are still different.
+
 When a hook fires, the host receives a `struct syscall_event` carrying the
 arguments, program counter, task, `pt_regs`, return value, and syscall name. The
 host can set `skip_syscall` to suppress the real syscall — this is how Penguin
@@ -57,6 +67,16 @@ host can set `skip_syscall` to suppress the real syscall — this is how Penguin
 scoping](architecture.md#analysis-scoping): logging (read-only) hooks set it so
 they only fire for the firmware-under-analysis subtree, skipping Penguin's own
 infrastructure; intervention hooks leave it clear so they apply everywhere.
+An `on_all` hook sees every process unless `scope_filter_explicit` is set too:
+the host sends its firmware-only default in `scope_filter_enabled`, and
+`scope_filter_explicit` says that the caller asked for it.
+
+### Arguments
+
+`syscall_event.args` holds each argument at its full size: on a 32-bit guest a
+64-bit argument (`loff_t`, `u64`) is one 64-bit value, and the numbers in a
+`value_filter` are compared with all of it. The host changes an argument by
+writing to `args` on entry; only the arguments it changed are written back.
 
 ### Portalcall fast path
 
