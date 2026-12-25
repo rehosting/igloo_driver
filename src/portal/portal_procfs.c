@@ -78,7 +78,14 @@ static ssize_t igloo_fetch_mmap_page(struct file *file, void *buffer, loff_t off
     set_fs(KERNEL_DS);
 #endif
 
+    /*
+     * mmap() holds the caller's mmap lock. If the model looks at a page of the
+     * program that isn't there, the fault would wait for that lock forever;
+     * with page faults off the access fails instead.
+     */
+    pagefault_disable();
     ret = file->f_op->read(file, (char __user *)buffer, size, &pos);
+    pagefault_enable();
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
     set_fs(old_fs);

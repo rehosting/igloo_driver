@@ -58,6 +58,28 @@ typedef void (*portal_op_handler)(portal_region *mem_region);
 void portal_op_would_block(portal_region *mem_region, int op);
 
 /*
+ * Whether current already holds its own mmap lock for writing, as in a model's
+ * mmap(). Taking it again, for a page fault too, would hang the task forever.
+ * 4.10 on MIPS doesn't record the owner. There only a model's read() during
+ * the driver's own mmap() is known, because that runs with page faults off.
+ */
+static inline bool portal_mmap_lock_is_ours(void)
+{
+    struct mm_struct *mm = current->mm;
+
+    if (!mm)
+        return false;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
+    // The low bits are flags: 1 means readers, and then the task is a guess
+    return (atomic_long_read(&mm->mmap_lock.owner) & ~6UL) == (unsigned long)current;
+#elif defined(CONFIG_RWSEM_SPIN_ON_OWNER)
+    return READ_ONCE(mm->mmap_sem.owner) == current;
+#else
+    return false;
+#endif
+}
+
+/*
  * The mm of @task, to read its fields (not its memory), without taking a
  * reference, which an atomic caller could end up dropping last (mmput()
  * sleeps). NULL for kernel threads and tasks past exit_mm().

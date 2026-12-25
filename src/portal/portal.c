@@ -341,10 +341,12 @@ static bool handle_post_memregion(portal_region *mem_region, bool atomic){
     if (handler && atomic && !portal_op_atomic_ok(op)) {
         portal_op_would_block(mem_region, op);
     } else if (handler) {
-        if (atomic)
+        bool no_fault = atomic || portal_mmap_lock_is_ours();
+
+        if (no_fault)
             pagefault_disable();
         handler(mem_region);
-        if (atomic)
+        if (no_fault)
             pagefault_enable();
         /*
          * WRITE_LAST is the host's last op: no reply, end the loop. So the
