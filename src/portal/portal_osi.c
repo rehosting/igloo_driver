@@ -191,9 +191,10 @@ static struct mm_struct *get_target_task_mm(portal_region *mem_region, bool *is_
     else
         task = pid_task(find_pid_ns(target_pid, &init_pid_ns), PIDTYPE_PID);
     if (task) {
-        if (is_current)
-            *is_current = (task == current);
         mm = get_task_mm(task);
+        // Another thread of current shares its memory, and its mmap lock
+        if (is_current)
+            *is_current = task == current || (mm && mm == current->mm);
     }
     rcu_read_unlock();
     return mm;
@@ -710,6 +711,15 @@ void handle_op_osi_mappings(portal_region *mem_region)
 
     // No such task, kernel thread, or task already past exit_mm()
     if (!mm) {
+        mem_region->header.size = (sizeof(struct osi_result_header));
+        mem_region->header.op = (HYPER_RESP_READ_OK);
+        return;
+    }
+
+    if (mm == current->mm && pagefault_disabled()) {
+        pr_warn_ratelimited("igloo: %s[%d]: its mappings can't be read during its mmap()\n",
+                            current->comm, task_pid_nr(current));
+        mmput(mm);
         mem_region->header.size = (sizeof(struct osi_result_header));
         mem_region->header.op = (HYPER_RESP_READ_OK);
         return;
